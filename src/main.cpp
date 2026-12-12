@@ -1402,7 +1402,7 @@ EvalStatus eval2(Context *cx, Statement const &st, Variant *left)
 		if (cx->has_error()) {
 			return Error;
 		}
-		if (f.op != op_assign && !left->is_monostate()) {
+		if (f.op != op_assign && (!left->is_monostate() || f.op == op_sub)) {
 			*left = rvalue(cx, *left);
 			right = rvalue(cx, right);
 		}
@@ -2115,6 +2115,19 @@ TEST(Calc, VariableArguments)
 	EXPECT_DOUBLE_EQ(calc(&cx, "sqrt(x = x + 7)").to_f64(&cx), 4);
 	EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 16);
 	EXPECT_FALSE(cx.has_error()) << cx.what_error();
+}
+
+TEST(Calc, NegateVariable)
+{
+	Context cx;
+	cx.set_variable("y", int64_t{2});
+	EXPECT_EQ(calc(&cx, "-y + 1").to_i64(&cx), -1);
+	EXPECT_EQ(calc(&cx, "-(y + 0)").to_i64(&cx), -2);
+	EXPECT_EQ(cx.get_variable("y").to_i64(&cx), 2);
+	ASSERT_FALSE(cx.has_error());
+	cx.set_variable("y", std::numeric_limits<int64_t>::min());
+	calc(&cx, "-y");
+	EXPECT_EQ(cx.what_error(), "Integer overflow");
 }
 
 void debug1()
