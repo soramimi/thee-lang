@@ -1402,7 +1402,7 @@ Variant rvalue(Context *cx, Variant const &v)
 		return cx->get_variable(p->name);
 	} else if (std::shared_ptr<Statement> const *p = std::get_if<std::shared_ptr<Statement>>(&v.value)) {
 		Variant ret;
-		eval2(cx, *p->get(), &ret);
+		if (eval2(cx, *p->get(), &ret) == Error) return {};
 		return ret;
 	}
 	return v;
@@ -1528,6 +1528,7 @@ EvalStatus eval2(Context *cx, Statement const &st, Variant *left)
 		}
 		if (std::shared_ptr<Statement> const *p = std::get_if<std::shared_ptr<Statement>>(&right.value)) {
 			auto [stat, val] = eval(cx, *p->get());
+			if (stat == Error) return Error;
 			right = val;
 		} else if (std::shared_ptr<Function> const *p = std::get_if<std::shared_ptr<Function>>(&right.value)) {
 			Function *func = p->get();
@@ -1692,6 +1693,7 @@ std::tuple<EvalStatus, Variant> eval(Context *cx, Block const &block)
 	for (Statement const &st : block.statements) {
 		left = {};
 		auto status = eval2(cx, st, &left);
+		if (cx->has_error()) return {Error, {}};
 		if (status != Return) {
 			return {status, {}};
 		}
@@ -2606,6 +2608,21 @@ TEST(Calc, FailedAssignmentPreservesValue)
 		EXPECT_TRUE(cx.has_error()) << source;
 		EXPECT_EQ(cx.get_variable("x").to_f64(&cx), 7) << source;
 	}
+}
+
+TEST(Calc, DeclarationStopsOnFirstError)
+{
+	Context cx;
+	calc(&cx, "i64 a = 7, b = 1 / 0, c = 2; i64 d; break;");
+	EXPECT_EQ(cx.what_error(), "Division by zero");
+	EXPECT_EQ(cx.variables.size(), 1u);
+	EXPECT_EQ(cx.get_variable("a").to_i64(&cx), 7);
+
+	Context nested;
+	calc(&nested, "i64 x = 7; while (1) { x = \"abc\"; break; } break;");
+	EXPECT_EQ(nested.what_error(), "Unexpected characters after integer");
+	EXPECT_EQ(nested.breakable, 0);
+	EXPECT_EQ(nested.get_variable("x").to_i64(&nested), 7);
 }
 
 void debug1()
