@@ -651,6 +651,7 @@ Variant lib_math_sqrt(Context *cx, std::vector<Statement> const &args)
 		return {};
 	}
 	auto [status, arg1] = eval(cx, args.front());
+	if (status == Error) return {};
 	double v = arg1.to_f64(cx);
 	if (cx->has_error()) return {};
 	if (v < 0.0) {
@@ -667,9 +668,11 @@ Variant lib_math_hypot(Context *cx, std::vector<Statement> const &args)
 		return {};
 	}
 	auto [stat1, arg1] = eval(cx, args[0]);
-	auto [stat2, arg2] = eval(cx, args[1]);
+	if (stat1 == Error) return {};
 	double x = arg1.to_f64(cx);
 	if (cx->has_error()) return {};
+	auto [stat2, arg2] = eval(cx, args[1]);
+	if (stat2 == Error) return {};
 	double y = arg2.to_f64(cx);
 	if (cx->has_error()) return {};
 	return std::hypot(x, y);
@@ -1318,70 +1321,53 @@ bool boolean_cast(Context *cx, Variant const &v)
 	return false;	
 }
 
+static EvalStatus eval_loop(Context *cx, Block const &condition, Block const &body,
+							bool run_first, Block const *update = nullptr)
+{
+	while (true) {
+		if (!run_first) {
+			auto [status, value] = eval(cx, condition);
+			if (status == Error) return Error;
+			bool proceed = boolean_cast(cx, value);
+			if (cx->has_error()) return Error;
+			if (!proceed) return Return;
+		}
+		run_first = false;
+		++cx->breakable;
+		auto [status, value] = eval(cx, body);
+		--cx->breakable;
+		if (status == Break) return Return;
+		if (status == Error) return Error;
+		if (update && std::get<0>(eval(cx, *update)) == Error) return Error;
+	}
+}
+
 EvalStatus eval2(Context *cx, Statement const &st, Variant *left)
 {
 	for (Statement::Instruction const &f : st.instructions) {
 		if (f.op == kw_if) {
-			std::shared_ptr<ControlFlowIf> const &cf_if = *std::get_if<std::shared_ptr<ControlFlowIf>>(&f.control_flow);
-			bool b = boolean_cast(cx, f.operand);
-			if (b) {
-				if (cf_if->then_block) {
-					auto [stat, val] = eval(cx, *cf_if->then_block);
-					if (stat == Break) return stat;
-				}
-			} else {
-				if (cf_if->else_block) {
-					auto [stat, val] = eval(cx, *cf_if->else_block);
-					if (stat == Break) return stat;
-				}
+			auto const &branch = std::get<std::shared_ptr<ControlFlowIf>>(f.control_flow);
+			bool condition = boolean_cast(cx, f.operand);
+			if (cx->has_error()) return Error;
+			auto const &body = condition ? branch->then_block : branch->else_block;
+			if (body) {
+				auto [status, value] = eval(cx, *body);
+				if (status != Return) return status;
 			}
 			continue;
 		}
 		if (f.op == kw_for) {
-			std::shared_ptr<ControlFlowFor> const &cf_for = *std::get_if<std::shared_ptr<ControlFlowFor>>(&f.control_flow);
-			if (cf_for->init_expr) {
-				eval(cx, *cf_for->init_expr);
-			}
-			cx->breakable++;
-			while (1) {
-				auto [stat, val] = eval(cx, *cf_for->cond_expr);
-				if (!boolean_cast(cx, val)) break;
-				auto [stat2, val2] = eval(cx, *cf_for->body_block);
-				if (stat2 == Break) {
-					break;
-				}
-				eval(cx, *cf_for->update_expr);
-			}
-			cx->breakable--;
-			continue;
+			auto const &loop = std::get<std::shared_ptr<ControlFlowFor>>(f.control_flow);
+			if (loop->init_expr && std::get<0>(eval(cx, *loop->init_expr)) == Error) return Error;
+			return eval_loop(cx, *loop->cond_expr, *loop->body_block, false, loop->update_expr.get());
 		}
 		if (f.op == kw_while) {
-			std::shared_ptr<ControlFlowWhile> const &cf_for = *std::get_if<std::shared_ptr<ControlFlowWhile>>(&f.control_flow);
-			cx->breakable++;
-			while (1) {
-				auto [stat, val] = eval(cx, *cf_for->cond_expr);
-				if (!boolean_cast(cx, val)) break;
-				auto [stat2, val2] = eval(cx, *cf_for->body_block);
-				if (stat2 == Break) {
-					break;
-				}
-			}
-			cx->breakable--;
-			continue;
+			auto const &loop = std::get<std::shared_ptr<ControlFlowWhile>>(f.control_flow);
+			return eval_loop(cx, *loop->cond_expr, *loop->body_block, false);
 		}
 		if (f.op == kw_do) {
-			std::shared_ptr<ControlFlowDoWhile> const &cf_for = *std::get_if<std::shared_ptr<ControlFlowDoWhile>>(&f.control_flow);
-			cx->breakable++;
-			while (1) {
-				auto [stat2, val2] = eval(cx, *cf_for->body_block);
-				if (stat2 == Break) {
-					break;
-				}
-				auto [stat, val] = eval(cx, *cf_for->cond_expr);
-				if (!boolean_cast(cx, val)) break;
-			}
-			cx->breakable--;
-			continue;			
+			auto const &loop = std::get<std::shared_ptr<ControlFlowDoWhile>>(f.control_flow);
+			return eval_loop(cx, *loop->cond_expr, *loop->body_block, true);
 		}
 		if (f.op == kw_break) {
 			std::shared_ptr<ControlFlowBreak> const &cf_break = *std::get_if<std::shared_ptr<ControlFlowBreak>>(&f.control_flow);
@@ -1430,8 +1416,10 @@ EvalStatus eval2(Context *cx, Statement const &st, Variant *left)
 				left->value = x + y;
 			} else if (f.op == op_sub) {
 				cx->push_error("Cannot subtract strings");
+				return Error;
 			} else if (f.op == op_mul) {
 				cx->push_error("Cannot multiply strings");
+				return Error;
 			} else if (f.op == op_div) {
 				left->value = joinpath(x, y);
 			}
@@ -1525,6 +1513,7 @@ EvalStatus eval2(Context *cx, Statement const &st, Variant *left)
 			*left = right;
 		} else {
 			cx->push_error("Type mismatch: cannot operate on different types");
+			return Error;
 		}
 	}
 	return Return;
@@ -1536,7 +1525,7 @@ std::tuple<EvalStatus, Variant> eval(Context *cx, Block const &block)
 	for (Statement const &st : block.statements) {
 		left = {};
 		auto status = eval2(cx, st, &left);
-		if (status == Break) {
+		if (status != Return) {
 			return {status, {}};
 		}
 	}
@@ -2033,6 +2022,7 @@ TEST(Calc, BreakAfterLoop)
 		"do {} while (0);"
 	}) {
 		Context cx;
+		cx.set_variable("i", int64_t{0});
 		calc(&cx, std::string(loop) + " break;");
 		EXPECT_EQ(cx.what_error(), "Break statement not within a loop") << loop;
 	}
@@ -2052,6 +2042,28 @@ TEST(Calc, MissingBody)
 	calc(&cx, "if (1) {} while (x) x = 0;");
 	EXPECT_FALSE(cx.has_error());
 	EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 0);
+}
+
+TEST(Calc, StopOnError)
+{
+	for (auto source : {"1 / 0; break;", "while (1) { 1 / 0; break; }",
+						"for (x = 0; x < 1; x = 1 / 0) {}",
+						"do { 1 / 0; } while (0);", "if (1 / 0) {} else break;",
+						"hypot(1 / 0, missing(1))", "1 / 0; println(123);"}) {
+		Context cx;
+		cx.set_variable("x", int64_t{0});
+		testing::internal::CaptureStdout();
+		calc(&cx, source);
+		EXPECT_EQ(testing::internal::GetCapturedStdout(), "") << source;
+		EXPECT_EQ(cx.what_error(), "Division by zero") << source;
+		EXPECT_EQ(cx.breakable, 0) << source;
+	}
+	Context cx;
+	cx.set_variable("x", int64_t{0});
+	calc(&cx, "while (1) { while (1) break; x = 1; break; }");
+	EXPECT_FALSE(cx.has_error());
+	EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 1);
+	EXPECT_EQ(cx.breakable, 0);
 }
 
 void debug1()
