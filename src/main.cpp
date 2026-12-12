@@ -1403,7 +1403,7 @@ Variant rvalue(Context *cx, Variant const &v)
 	} else if (std::shared_ptr<Statement> const *p = std::get_if<std::shared_ptr<Statement>>(&v.value)) {
 		Variant ret;
 		if (eval2(cx, *p->get(), &ret) == Error) return {};
-		return ret;
+		return rvalue(cx, ret);
 	}
 	return v;
 }
@@ -2623,6 +2623,20 @@ TEST(Calc, DeclarationStopsOnFirstError)
 	EXPECT_EQ(nested.what_error(), "Unexpected characters after integer");
 	EXPECT_EQ(nested.breakable, 0);
 	EXPECT_EQ(nested.get_variable("x").to_i64(&nested), 7);
+}
+
+TEST(Calc, InitializeFromVariable)
+{
+	Context cx;
+	calc(&cx, R"(i64 a = 42, b = a; f64 f = (a); string s = "abc", t = s;
+	             auto copy = a; a = 9; s = "changed";)");
+	ASSERT_FALSE(cx.has_error()) << cx.what_error();
+	EXPECT_EQ(cx.get_variable("b").to_i64(&cx), 42);
+	EXPECT_TRUE(cx.get_variable("f").is_f64());
+	EXPECT_EQ(cx.get_variable("f").to_f64(&cx), 42);
+	EXPECT_EQ(cx.get_variable("t").to_string(), "abc");
+	EXPECT_TRUE(cx.get_variable("copy").is_i64());
+	EXPECT_EQ(calc(&cx, "copy + 1").to_i64(&cx), 43);
 }
 
 void debug1()
