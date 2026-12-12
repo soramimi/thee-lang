@@ -1488,6 +1488,7 @@ EvalStatus eval2(Context *cx, Statement const &st, Variant *left)
 				assert(def);
 				if (def) {
 					Variant v = rvalue(cx, *def->value);
+					if (cx->has_error()) return Error;
 					if (def->type == kw_f64) {
 						v = v.to_f64(cx);
 					} else if (def->type == kw_i64) {
@@ -1495,6 +1496,7 @@ EvalStatus eval2(Context *cx, Statement const &st, Variant *left)
 					} else if (def->type == kw_string) {
 						v = v.to_string();
 					}
+					if (cx->has_error()) return Error;
 					v.auto_type = def->auto_type;
 					auto it = cx->variables.find(def->name);
 					if (it == cx->variables.end()) {
@@ -2579,6 +2581,17 @@ auto z = x / y;
 		Variant z = cx.get_variable("z");
 		EXPECT_TRUE(z.is_string());
 		EXPECT_EQ(z.to_string(), "abc/def");
+	}
+}
+
+TEST(Calc, FailedDeclaration)
+{
+	for (auto source : {"i64 x = 1 / 0;", "string x = missing;", "i64 x = 1e100;",
+						"i64 x = \"abc\";", "auto x = sqrt(-1);"}) {
+		Context cx;
+		calc(&cx, source);
+		EXPECT_TRUE(cx.has_error()) << source;
+		EXPECT_EQ(cx.variables.count("x"), 0u) << source;
 	}
 }
 
