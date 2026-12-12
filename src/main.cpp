@@ -644,14 +644,22 @@ enum EvalStatus {
 };
 std::tuple<EvalStatus, Variant> eval(Context *cx, Block const &block);
 
+Variant rvalue(Context *cx, Variant const &v);
+
+static Variant eval_argument(Context *cx, Statement const &arg)
+{
+	auto [status, value] = eval(cx, arg);
+	return status == Error ? Variant{} : rvalue(cx, value);
+}
+
 Variant lib_math_sqrt(Context *cx, std::vector<Statement> const &args)
 {
 	if (args.size() != 1) {
 		cx->push_error("sqrt() takes exactly one argument");
 		return {};
 	}
-	auto [status, arg1] = eval(cx, args.front());
-	if (status == Error) return {};
+	Variant arg1 = eval_argument(cx, args.front());
+	if (cx->has_error()) return {};
 	double v = arg1.to_f64(cx);
 	if (cx->has_error()) return {};
 	if (v < 0.0) {
@@ -667,12 +675,12 @@ Variant lib_math_hypot(Context *cx, std::vector<Statement> const &args)
 		cx->push_error("hypot() takes exactly two arguments");
 		return {};
 	}
-	auto [stat1, arg1] = eval(cx, args[0]);
-	if (stat1 == Error) return {};
+	Variant arg1 = eval_argument(cx, args[0]);
+	if (cx->has_error()) return {};
 	double x = arg1.to_f64(cx);
 	if (cx->has_error()) return {};
-	auto [stat2, arg2] = eval(cx, args[1]);
-	if (stat2 == Error) return {};
+	Variant arg2 = eval_argument(cx, args[1]);
+	if (cx->has_error()) return {};
 	double y = arg2.to_f64(cx);
 	if (cx->has_error()) return {};
 	return std::hypot(x, y);
@@ -682,7 +690,7 @@ static std::string sprint_(Context *cx, std::vector<Statement> const &args, bool
 {
 	std::string line;
 	for (size_t i = 0; i < args.size(); i++) {
-		auto [stat, arg] = eval(cx, args[i]);
+		Variant arg = eval_argument(cx, args[i]);
 		if (cx->has_error()) return {};
 		if (i != 0) {
 			line += ' ';
@@ -728,13 +736,13 @@ static std::string printf_(Context *cx, std::vector<Statement> const &args)
 	fmt f;
 	std::string s;
 	if (args.size() > 0) {
-		auto [stat, arg] = eval(cx, args[0]);
+		Variant arg = eval_argument(cx, args[0]);
 		if (cx->has_error()) return {};
 		s = arg.to_string();
 	}
 	f.reset(0, s);
 	for (size_t i = 1; i < args.size(); i++) {
-		auto [stat, arg] = eval(cx, args[i]);
+		Variant arg = eval_argument(cx, args[i]);
 		if (cx->has_error()) return {};
 		f.arg(arg.to_string());
 	}
@@ -2091,6 +2099,22 @@ TEST(Calc, CopyVariable)
 	calc(&cx, "x = missing");
 	EXPECT_EQ(cx.what_error(), "Undefined variable: missing");
 	EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 2);
+}
+
+TEST(Calc, VariableArguments)
+{
+	Context cx;
+	cx.set_variable("x", int64_t{9});
+	cx.set_variable("y", int64_t{2});
+	EXPECT_DOUBLE_EQ(calc(&cx, "sqrt(x)").to_f64(&cx), 3);
+	EXPECT_DOUBLE_EQ(calc(&cx, "hypot(x, y)").to_f64(&cx), std::sqrt(85.0));
+	testing::internal::CaptureStdout();
+	calc(&cx, "println(x)");
+	EXPECT_EQ(testing::internal::GetCapturedStdout(), "9\n");
+	EXPECT_EQ(calc(&cx, R"(sprintf("%d", y))").to_string(), "2");
+	EXPECT_DOUBLE_EQ(calc(&cx, "sqrt(x = x + 7)").to_f64(&cx), 4);
+	EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 16);
+	EXPECT_FALSE(cx.has_error()) << cx.what_error();
 }
 
 void debug1()
