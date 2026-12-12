@@ -1530,11 +1530,11 @@ EvalStatus eval2(Context *cx, Statement const &st, Variant *left)
 				auto converted = convert_value(cx, lvalue->type, right);
 				if (!converted) return Error;
 				lvalue->value = *converted;
+				*left = lvalue->value;
 			} else {
 				cx->push_error("Left-hand side of assignment must be a variable");
 				return Error;
 			}
-			*left = right;
 		} else if ((left->is_monostate() || left->is_string()) && right.is_string()) {
 			std::string x = rvalue(cx, *left).to_string();
 			std::string y = rvalue(cx, right).to_string();
@@ -2638,6 +2638,21 @@ TEST(Calc, InvalidFloatText)
 	calc(&cx, R"(y = "abc";)");
 	EXPECT_TRUE(cx.has_error());
 	EXPECT_EQ(cx.get_variable("y").to_f64(&cx), 2.5);
+}
+
+TEST(Calc, AssignmentResultUsesStoredType)
+{
+	Context cx;
+	auto v = calc(&cx, "i64 x; x = 1.9;");
+	ASSERT_TRUE(v.is_i64());
+	EXPECT_EQ(v.to_i64(&cx), 1);
+	calc(&cx, "if (x = 0.5) x = 9;");
+	ASSERT_FALSE(cx.has_error()) << cx.what_error();
+	EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 0);
+	auto text = calc(&cx, "string s; s = 42;");
+	ASSERT_TRUE(text.is_string());
+	EXPECT_EQ(text.to_string(), "42");
+	EXPECT_EQ(calc_f64("f64 a; (a = 1) / 2"), 0.5);
 }
 
 void debug1()
