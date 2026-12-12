@@ -602,9 +602,6 @@ public:
 	Operator()
 		: id_((uintptr_t)op_add.data())
 		, priority_(1)
-#ifndef NDEBUG
-		, name_(op_add)
-#endif
 	{
 	}
 	Operator(std::string_view op, int priority)
@@ -674,16 +671,13 @@ public:
 	std::shared_ptr<Block> cond_expr;
 };
 
-class ControlFlowBreak {
-};
-
 class Statement {
 private:
 public:
 	struct Instruction {
 		Operator op;
 		Variant operand;
-		std::variant<std::monostate, std::shared_ptr<ControlFlowIf>, std::shared_ptr<ControlFlowFor>, std::shared_ptr<ControlFlowWhile>, std::shared_ptr<ControlFlowDoWhile>, std::shared_ptr<ControlFlowBreak>> control_flow;
+		std::variant<std::monostate, std::shared_ptr<ControlFlowIf>, std::shared_ptr<ControlFlowFor>, std::shared_ptr<ControlFlowWhile>, std::shared_ptr<ControlFlowDoWhile>> control_flow;
 		Instruction() = default;
 		Instruction(Operator op, Variant operand)
 			: op(op)
@@ -1022,67 +1016,64 @@ int parse_factor(Context *cx, std::string_view s, Variant *var)
 	return 0;
 }
 
-bool starts_with(std::string_view s, std::string_view t)
+int parse_binary_operator(Context *cx, std::string_view s, Operator *op_out)
 {
-	return s.size() >= t.size() && std::equal(t.begin(), t.end(), s.begin());
-}
-
-int parse_binary_operator(Context *cx, std::string_view s, Operator *op)
-{
-	char const *begin = s.data();
-	char const *end = begin + s.size();
-	int n = scan_space(cx, begin, end);
+	char const *head = s.data();
+	
+	int n = scan_space(cx, s);
 	if (cx->has_error()) return 0;
-	begin += n;
-	std::string_view token(begin, end - begin);
-	if (begin < end) {
-		if (begin + 1 < end) {
-			if (starts_with(token, op_eq)) {
-				*op = Operator(op_eq, 2);
-				return n + 2;
+	s.remove_prefix(n);
+	
+	auto Match = [&](size_t len, int priority, std::string_view op)-> bool {
+		assert(len == op.size());
+		if (s.size() >= op.size() && std::equal(op.begin(), op.end(), s.begin())) {
+			*op_out = Operator(op, priority);
+			size_t m = op.size();
+			s.remove_prefix(m);
+			return true;
+		}
+		return false;
+	};
+	
+	auto Done = [&](){
+		return s.data() - head;
+	};
+	
+	struct OpItem {
+		int priority;
+		std::string_view op;
+	};
+	OpItem items[]
+		= {
+		   {  1, op_assign },
+		   {  2, op_eq     },
+		   {  2, op_ge     },
+		   {  2, op_gt     },
+		   {  2, op_le     },
+		   {  2, op_lt     },
+		   {  2, op_ne     },
+		   {  3, op_add    },
+		   {  3, op_sub    },
+		   {  4, op_div    },
+		   {  4, op_mul    },
+		   };
+	static bool initialized = false;
+	if (!initialized) {
+		// must be sorted by length descending to avoid ambiguity
+		std::sort(std::begin(items), std::end(items), [](OpItem const &a, OpItem const &b){
+			if (a.op.size() != b.op.size()) {
+				return a.op.size() > b.op.size();
 			}
-			if (starts_with(token, op_ne)) {
-				*op = Operator(op_ne, 2);
-				return n + 2;
-			}			
-			if (starts_with(token, op_le)) {
-				*op = Operator(op_le, 2);
-				return n + 2;
-			}
-			if (starts_with(token, op_ge)) {
-				*op = Operator(op_ge, 2);
-				return n + 2;
-			}			
-		}
-		if (*begin == '=') {
-			*op = Operator(op_assign, 1);
-			return n + 1;
-		}
-		if (*begin == '+') {
-			*op = Operator(op_add, 3);
-			return n + 1;
-		}
-		if (*begin == '-') {
-			*op = Operator(op_sub, 3);
-			return n + 1;
-		}
-		if (*begin == '*') {
-			*op = Operator(op_mul, 4);
-			return n + 1;
-		}
-		if (*begin == '/') {
-			*op = Operator(op_div, 4);
-			return n + 1;
-		}
-		if (*begin == '<') {
-			*op = Operator(op_lt, 2);
-			return n + 1;
-		}
-		if (*begin == '>') {
-			*op = Operator(op_gt, 2);
-			return n + 1;
+			return false;
+		});
+	}
+	
+	for (auto const &item : items) {
+		if (Match(item.op.size(), item.priority, item.op)) {
+			return Done();
 		}
 	}
+	
 	return 0;
 }
 
@@ -1096,9 +1087,9 @@ int parse_formula(Context *cx, std::string_view s, int current_priority, Stateme
 			return 0;
 		}
 		s.remove_prefix(n);
-		st->instructions.emplace_back(Operator(), var);
+		st->instructions.emplace_back(Operator(op_add, 3), var);
 	}
-	Operator op;
+	Operator op(op_add, 1);
 	while (1) {
 		if (current_priority != 0) {
 			int n = parse_binary_operator(cx, s, &op);
@@ -1162,7 +1153,7 @@ bool accept_next_char(Context *cx, std::string_view *s, char c)
 	return false;
 }
 
-int parse_block(Context *cx, std::string_view s, Block *block);
+std::shared_ptr<Block> require_block(Context *cx, std::string_view *s);
 
 int parse_statement(Context *cx, std::string_view s, Statement *st)
 {
@@ -1189,17 +1180,19 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 			cx->push_error("Expected ')' after condition");
 			return 0;
 		}
-		std::shared_ptr<Block> bl_then = std::make_shared<Block>();
-		n = parse_block(cx, s, bl_then.get());
+		
+		std::shared_ptr<Block> bl_then = require_block(cx, &s);
 		if (cx->has_error()) return 0;
-		s.remove_prefix(n);
+		assert(bl_then);
+		
 		n = parse_symbol(cx, s, &sym);
 		if (n > 0 && sym == kw_else) {
 			s.remove_prefix(n);
-			std::shared_ptr<Block> bl_else = std::make_shared<Block>();
-			n = parse_block(cx, s, bl_else.get());
+			
+			std::shared_ptr<Block> bl_else = require_block(cx, &s);
 			if (cx->has_error()) return 0;
-			s.remove_prefix(n);
+			assert(bl_else);
+			
 			std::shared_ptr<ControlFlowIf> cf_if = std::make_shared<ControlFlowIf>();
 			cf_if->then_block = bl_then;
 			cf_if->else_block = bl_else;
@@ -1217,22 +1210,26 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 		}
 	} else if (n > 0 && sym == kw_while) {
 		s.remove_prefix(n);
+		
 		if (!accept_next_char(cx, &s, '(')) {
 			cx->push_error("Expected '(' after 'while'");
 			return 0;
 		}
+		
 		Statement st_cond;
 		n = parse_formula(cx, s, 0, &st_cond);
 		if (cx->has_error()) return 0;
 		s.remove_prefix(n);
+		
 		if (!accept_next_char(cx, &s, ')')) {
 			cx->push_error("Expected ')' after 'while' condition");
 			return 0;
 		}
-		std::shared_ptr<Block> block = std::make_shared<Block>();
-		n = parse_block(cx, s, block.get());
+		
+		std::shared_ptr<Block> block = require_block(cx, &s);
 		if (cx->has_error()) return 0;
-		s.remove_prefix(n);
+		assert(block);
+		
 		std::shared_ptr<ControlFlowWhile> cf_while = std::make_shared<ControlFlowWhile>();
 		cf_while->cond_expr = std::make_shared<Block>(st_cond);
 		cf_while->body_block = block;
@@ -1241,10 +1238,11 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 		return s.data() - head;
 	} else if (n > 0 && sym == kw_do) {
 		s.remove_prefix(n);
-		std::shared_ptr<Block> block = std::make_shared<Block>();
-		n = parse_block(cx, s, block.get());
+		
+		std::shared_ptr<Block> block = require_block(cx, &s);
 		if (cx->has_error()) return 0;
-		s.remove_prefix(n);
+		assert(block);
+		
 		n = parse_symbol(cx, s, &sym);
 		if (n > 0 && sym == kw_while) {
 			s.remove_prefix(n);
@@ -1252,18 +1250,22 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 				cx->push_error("Expected '(' after 'while'");
 				return 0;
 			}
+			
 			Statement st_cond;
 			n = parse_formula(cx, s, 0, &st_cond);
 			if (cx->has_error()) return 0;
 			s.remove_prefix(n);
+			
 			if (!accept_next_char(cx, &s, ')')) {
 				cx->push_error("Expected ')' after 'while' condition");
 				return 0;
 			}
+			
 			if (!accept_next_char(cx, &s, ';')) {
 				cx->push_error("Expected ';' after 'do-while' statement");
 				return 0;
 			}
+			
 			std::shared_ptr<ControlFlowDoWhile> cf_dowhile = std::make_shared<ControlFlowDoWhile>();
 			cf_dowhile->body_block = block;
 			cf_dowhile->cond_expr = std::make_shared<Block>(st_cond);
@@ -1276,38 +1278,45 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 		}		
 	} else if (n > 0 && sym == kw_for) {
 		s.remove_prefix(n);
+		
 		if (!accept_next_char(cx, &s, '(')) {
 			cx->push_error("Expected '(' after 'for'");
 			return 0;
 		}
+		
 		Statement st_init;
 		n = parse_formula(cx, s, 0, &st_init);
 		if (cx->has_error()) return 0;
 		s.remove_prefix(n);
+		
 		if (!accept_next_char(cx, &s, ';')) {
 			cx->push_error("Expected ';' after 'for' initialization");
 			return 0;
 		}
+		
 		Statement st_cond;
 		n = parse_formula(cx, s, 0, &st_cond);
 		if (cx->has_error()) return 0;
 		s.remove_prefix(n);
+		
 		if (!accept_next_char(cx, &s, ';')) {
 			cx->push_error("Expected ';' after 'for' condition");
 			return 0;
 		}
+		
 		Statement st_update;
 		n = parse_formula(cx, s, 0, &st_update);
 		if (cx->has_error()) return 0;
 		s.remove_prefix(n);
+		
 		if (!accept_next_char(cx, &s, ')')) {
 			cx->push_error("Expected ')' after 'for' update");
 			return 0;
 		}
-		std::shared_ptr<Block> block = std::make_shared<Block>();
-		n = parse_block(cx, s, block.get());
+		
+		std::shared_ptr<Block> block = require_block(cx, &s);
 		if (cx->has_error()) return 0;
-		s.remove_prefix(n);
+		assert(block);
 		
 		std::shared_ptr<ControlFlowFor> cf_for = std::make_shared<ControlFlowFor>();
 		cf_for->init_expr = std::make_shared<Block>(st_init);
@@ -1319,9 +1328,9 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 		return s.data() - head;
 	} else if (n > 0 && sym == kw_break) {
 		s.remove_prefix(n);
-		std::shared_ptr<ControlFlowBreak> cf_break = std::make_shared<ControlFlowBreak>();
+		
 		st->instructions.emplace_back(Operator(kw_break, 0), Variant{});
-		st->instructions.back().control_flow = cf_break;
+		
 		(void)accept_next_char(cx, &s, ';');
 		return s.data() - head;
 	} else if (n > 0 && (sym == kw_f64 || sym == kw_i64 || sym == kw_string || sym == kw_auto)) {
@@ -1339,6 +1348,7 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 				return 0;
 			}
 			s.remove_prefix(n);
+			
 			auto def = std::make_shared<Define>(name);
 			Variant initial;
 			if (sym == kw_f64) {
@@ -1351,6 +1361,7 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 				def->type = VariableType::String;
 				initial = std::string{};
 			}
+			
 			if (accept_next_char(cx, &s, '=')) {
 				auto expr = std::make_shared<Statement>();
 				n = parse_formula(cx, s, 1, expr.get());
@@ -1360,8 +1371,10 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 					return 0;
 				}
 				s.remove_prefix(n);
+				
 				initial = expr;
 			}
+			
 			def->value = std::make_shared<Variant>(std::move(initial));
 			st->instructions.emplace_back(Operator(op_define, 0), def);
 		} while (accept_next_char(cx, &s, ','));
@@ -1374,7 +1387,9 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 	
 	n = parse_formula(cx, s, 0, st);
 	s.remove_prefix(n);
+	
 	(void)accept_next_char(cx, &s, ';');
+	
 	return s.data() - head;	
 }
 
@@ -1407,6 +1422,19 @@ int parse_block(Context *cx, std::string_view s, Block *block)
 		block->statements.push_back(std::move(st));
 	}
 	return s.data() - head;
+}
+
+std::shared_ptr<Block> require_block(Context *cx, std::string_view *s)
+{
+	std::shared_ptr<Block> block = std::make_shared<Block>();
+	int n = parse_block(cx, *s, block.get());
+	if (cx->has_error()) return {};
+	if (n == 0) {
+		cx->push_error("Expected block");
+		return {};
+	}
+	s->remove_prefix(n);
+	return block;
 }
 
 EvalStatus eval2(Context *cx, Statement const &st, Variant *left);
@@ -1514,7 +1542,7 @@ EvalStatus eval2(Context *cx, Statement const &st, Variant *left)
 			return eval_loop(cx, *loop->cond_expr, *loop->body_block, true);
 		}
 		if (f.op == kw_break) {
-			std::shared_ptr<ControlFlowBreak> const &cf_break = *std::get_if<std::shared_ptr<ControlFlowBreak>>(&f.control_flow);
+			// std::shared_ptr<ControlFlowBreak> const &cf_break = *std::get_if<std::shared_ptr<ControlFlowBreak>>(&f.control_flow);
 			if (cx->breakable > 0) {
 				return Break;
 			} else {
