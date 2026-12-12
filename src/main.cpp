@@ -54,9 +54,23 @@ public:
 	std::vector<Statement> args;
 };
 
+class Define {
+public:
+	std::string name;
+	bool auto_type = false;
+	std::string_view type;
+	std::shared_ptr<Variant> value;
+	Define() = default;
+	Define(std::string_view s)
+		: name(s)
+	{
+	}
+};
+
 class Variant {
 public:
-	std::variant<std::monostate, double, int64_t, std::string, Symbol, std::shared_ptr<Statement>, std::shared_ptr<Function>> value;
+	bool auto_type = false;
+	std::variant<std::monostate, double, int64_t, std::string, Symbol, std::shared_ptr<Define>, std::shared_ptr<Statement>, std::shared_ptr<Function>> value;
 	Variant()
 	{
 	}
@@ -66,6 +80,7 @@ public:
 	Variant(Symbol const &s) : value(s) {}
 	Variant(std::shared_ptr<Statement> st) : value(st) {}
 	Variant(std::shared_ptr<Function> func) : value(func) {}
+	Variant(std::shared_ptr<Define> def) : value(def) {}
 	bool is_monostate() const
 	{
 		return std::holds_alternative<std::monostate>(value);
@@ -116,6 +131,12 @@ public:
 	void set_variable(std::string_view name, Variant const &value)
 	{
 		variables[std::string(name)] = std::make_shared<Variant>(value);
+	}
+	void set_auto_variable(std::string_view name, Variant const &value)
+	{
+		Variant autoval = value;
+		autoval.auto_type = true;
+		variables[std::string(name)] = std::make_shared<Variant>(autoval);
 	}
 	Variant get_variable(std::string_view name) const
 	{
@@ -516,6 +537,7 @@ static constexpr std::string_view op_gt = ">";
 static constexpr std::string_view op_le = "<=";
 static constexpr std::string_view op_ge = ">=";
 static constexpr std::string_view op_assign = "=";
+static constexpr std::string_view op_define = "define";
 
 static constexpr std::string_view kw_if = "if";
 static constexpr std::string_view kw_else = "else";
@@ -523,6 +545,11 @@ static constexpr std::string_view kw_for = "for";
 static constexpr std::string_view kw_while = "while";
 static constexpr std::string_view kw_do = "do";
 static constexpr std::string_view kw_break = "break";
+
+static constexpr std::string_view kw_f64 = "f64";
+static constexpr std::string_view kw_i64 = "i64";
+static constexpr std::string_view kw_string = "string";
+static constexpr std::string_view kw_auto = "auto";
 
 static constexpr std::string_view fn_sqrt = "sqrt";
 static constexpr std::string_view fn_hypot = "hypot";
@@ -1267,6 +1294,67 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 		st->instructions.back().control_flow = cf_break;
 		(void)accept_next_char(cx, &s, ';');
 		return s.data() - head;
+	} else if (n > 0 && (sym == kw_f64 || sym == kw_i64 || sym == kw_string || sym == kw_auto)) {
+		s.remove_prefix(n);
+		do {
+			Variant val;
+			std::string_view kw;
+			n = parse_symbol(cx, s, &kw);
+			if (n > 0) {
+				s.remove_prefix(n);
+				if (sym == kw_auto) {
+					sym = kw_auto;
+					val = Variant();
+					val.auto_type = true;
+				} else if (sym == kw_f64) {
+					sym = kw_f64;
+					val = Variant(0.0);
+				} else if (sym == kw_i64) {
+					sym = kw_i64;
+					val = Variant(int64_t(0));
+				} else if (sym == kw_string) {
+					sym = kw_string;
+					val = Variant(std::string());
+				} else {
+					assert(0);
+				}
+			}
+			if (n == 0) {
+				cx->push_error("Expected symbol after type declaration");
+				return 0;
+			}
+			if (accept_next_char(cx, &s, '=')) {
+				std::shared_ptr<Statement> st2 = std::make_shared<Statement>();
+				n = parse_formula(cx, s, 1, st2.get());
+				if (cx->has_error()) return 0;
+				if (n == 0) {
+					cx->push_error("Expected expression after '='");
+					return 0;
+				}
+				s.remove_prefix(n);
+				// st->instructions.emplace_back(Operator(op_var, 0), Symbol(kw));
+				// st->instructions.emplace_back(Operator(op_assign, 1), st2);
+				Define def;
+				def.name = kw;
+				def.type = sym;
+				def.auto_type = false;
+				def.value = std::make_shared<Variant>(st2);
+				st->instructions.emplace_back(Operator(op_define, 0), std::make_shared<Define>(def));
+			} else {
+				// st->instructions.emplace_back(Operator(op_var, 0), Symbol(kw));
+				// st->instructions.emplace_back(Operator(op_assign, 1), val);
+				Define def;
+				def.name = kw;
+				def.type = sym;
+				def.auto_type = false;
+				def.value = std::make_shared<Variant>(val);
+				st->instructions.emplace_back(Operator(op_define, 0), std::make_shared<Define>(def));
+			}
+		} while (accept_next_char(cx, &s, ','));
+		if (!accept_next_char(cx, &s, ';')) {
+			cx->push_error("Expected ';' after variable declaration");
+		}
+		return s.data() - head;
 	}
 	
 	n = parse_formula(cx, s, 0, st);
@@ -1337,8 +1425,7 @@ bool boolean_cast(Context *cx, Variant const &v)
 	return false;	
 }
 
-static EvalStatus eval_loop(Context *cx, Block const &condition, Block const &body,
-							bool run_first, Block const *update = nullptr)
+static EvalStatus eval_loop(Context *cx, Block const &condition, Block const &body, bool run_first, Block const *update = nullptr)
 {
 	while (true) {
 		if (!run_first) {
@@ -1394,7 +1481,36 @@ EvalStatus eval2(Context *cx, Statement const &st, Variant *left)
 				return Error;
 			}
 		}
-		Variant right = f.operand;
+		Variant right;
+		if (f.op == op_define) {
+			if (std::shared_ptr<Define> const *p = std::get_if<std::shared_ptr<Define>>(&f.operand.value)) {
+				Define *def = p->get();
+				assert(def);
+				if (def) {
+					Variant v = rvalue(cx, *def->value);
+					if (def->type == kw_f64) {
+						v = v.to_f64(cx);
+					} else if (def->type == kw_i64) {
+						v = v.to_i64(cx);
+					} else if (def->type == kw_string) {
+						v = v.to_string();
+					}
+					v.auto_type = def->auto_type;
+					auto it = cx->variables.find(def->name);
+					if (it == cx->variables.end()) {
+						cx->variables.insert({def->name, std::make_shared<Variant>(v)});
+					} else {
+						*it->second = v;
+					}
+				}
+			} else {
+				cx->push_error("Invalid variable declaration");
+				return Error;
+			}
+			continue;
+		} else {
+			right = f.operand;
+		}
 		if (std::shared_ptr<Statement> const *p = std::get_if<std::shared_ptr<Statement>>(&right.value)) {
 			auto [stat, val] = eval(cx, *p->get());
 			right = val;
@@ -1419,7 +1535,25 @@ EvalStatus eval2(Context *cx, Statement const &st, Variant *left)
 			right = rvalue(cx, right);
 			if (Symbol *p = std::get_if<Symbol>(&left->value)) {
 				if (std::shared_ptr<Variant> lvalue = p->lvalue.lock()) {
-					*lvalue = right;
+					if (lvalue->auto_type) {
+						*lvalue = right;
+						lvalue->auto_type = true;
+					} else {
+						Variant v;
+						if (lvalue->is_f64()) {
+							v = right.to_f64(cx);
+						} else if (lvalue->is_i64()) {
+							v = right.to_i64(cx);
+						} else if (lvalue->is_string()) {
+							v = right.to_string();
+						} else if (lvalue->is_monostate()) {
+							v = {};
+						} else {
+							cx->push_error("Invalid assignment value");
+							return Error;
+						}
+						*lvalue = v;
+					}
 				}
 			} else {
 				cx->push_error("Left-hand side of assignment must be a variable");
@@ -2246,8 +2380,8 @@ TEST(Calc, InvalidUnicodeEscapes)
 TEST(Calc, CopyVariablePreservesType)
 {
 	Context cx;
-	cx.set_variable("x", int64_t{0});
-	cx.set_variable("y", 2.5);
+	cx.set_auto_variable("x", int64_t{0});
+	cx.set_auto_variable("y", 2.5);
 	auto number = calc(&cx, "x = y; y = 0; -x");
 	ASSERT_FALSE(cx.has_error()) << cx.what_error();
 	ASSERT_TRUE(number.is_f64());
@@ -2341,6 +2475,111 @@ TEST(Calc, FloatOutputBufferBoundary)
 	ASSERT_FALSE(cx.has_error()) << cx.what_error();
 	EXPECT_EQ(output, "-" + expected + "\n");
 	EXPECT_EQ(count.to_i64(&cx), 52);
+}
+
+TEST(Calc, Declaration)
+{
+	{
+		Context cx;
+		Variant v = calc(&cx, R"--(
+f64 x;
+x = 42;
+)--");
+		Variant x = cx.get_variable("x");
+		EXPECT_TRUE(x.is_f64());
+		EXPECT_EQ(x.to_f64(&cx), 42);
+	}
+	{
+		Context cx;
+		Variant v = calc(&cx, R"--(
+f64 x = 42;
+)--");
+		Variant x = cx.get_variable("x");
+		EXPECT_TRUE(x.is_f64());
+		EXPECT_EQ(x.to_f64(&cx), 42);
+	}
+	{
+		Context cx;
+		Variant v = calc(&cx, R"--(
+f64 x = 42;
+f64 y = 57;
+f64 z = x + y;
+)--");
+		Variant z = cx.get_variable("z");
+		EXPECT_TRUE(z.is_f64());
+		EXPECT_EQ(z.to_f64(&cx), 99);
+	}
+	{
+		Context cx;
+		Variant v = calc(&cx, R"--(
+i64 x;
+x = 42;
+)--");
+		Variant x = cx.get_variable("x");
+		EXPECT_TRUE(x.is_i64());
+		EXPECT_EQ(x.to_i64(&cx), 42);
+	}
+	{
+		Context cx;
+		Variant v = calc(&cx, R"--(
+i64 x = 42;
+)--");
+		Variant x = cx.get_variable("x");
+		EXPECT_TRUE(x.is_i64());
+		EXPECT_EQ(x.to_i64(&cx), 42);
+	}
+	{
+		Context cx;
+		Variant v = calc(&cx, R"--(
+i64 x = 42;
+i64 y = 57;
+i64 z = x + y;
+)--");
+		Variant z = cx.get_variable("z");
+		EXPECT_TRUE(z.is_i64());
+		EXPECT_EQ(z.to_i64(&cx), 99);
+	}
+	{
+		Context cx;
+		Variant v = calc(&cx, R"--(
+string x;
+x = "abc";
+)--");
+		Variant x = cx.get_variable("x");
+		EXPECT_TRUE(x.is_string());
+		EXPECT_EQ(x.to_string(), "abc");
+	}
+	{
+		Context cx;
+		Variant v = calc(&cx, R"--(
+string x = "abc";
+)--");
+		Variant x = cx.get_variable("x");
+		EXPECT_TRUE(x.is_string());
+		EXPECT_EQ(x.to_string(), "abc");
+	}
+	{
+		Context cx;
+		Variant v = calc(&cx, R"--(
+string x = "abc";
+string y = "def";
+string z = x + y;
+)--");
+		Variant z = cx.get_variable("z");
+		EXPECT_TRUE(z.is_string());
+		EXPECT_EQ(z.to_string(), "abcdef");
+	}
+	{
+		Context cx;
+		Variant v = calc(&cx, R"--(
+auto x = "abc";
+auto y = "def";
+auto z = x / y;
+)--");
+		Variant z = cx.get_variable("z");
+		EXPECT_TRUE(z.is_string());
+		EXPECT_EQ(z.to_string(), "abc/def");
+	}
 }
 
 void debug1()
