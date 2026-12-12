@@ -1,0 +1,2052 @@
+
+#include <iostream>
+#include <optional>
+#include <vector>
+#include <functional>
+#include <climits>
+#include <cstring>
+#include <cmath>
+#include <cstdint>
+#include <charconv>
+#include <limits>
+#include <gtest/gtest.h>
+#include <variant>
+#include <memory>
+#include <fmt.h>
+#include "toi.h"
+#include "joinpath.h"
+#include "checked_operator.h"
+
+struct Error {
+	std::string what_;
+	size_t offset = 0;
+	size_t line = 0;
+	size_t column = 0;
+	std::string what() const { return what_; }
+};
+
+class Statement;
+class Variant;
+class Context;
+
+int parse_number(Context *cx, char const *begin, char const *end, double *out);
+int scan_space(Context *cx, char const *begin, char const *end);
+static inline int scan_space(Context *cx, std::string_view s)
+{
+	return scan_space(cx, s.data(), s.data() + s.size());
+}
+
+class Symbol {
+public:
+	std::string name;
+	std::weak_ptr<Variant> lvalue;
+	Symbol() = default;
+	Symbol(std::string_view s)
+		: name(s)
+	{
+	}
+};
+
+class Function {
+public:
+	std::string symbol;
+	std::vector<Statement> args;
+};
+
+class Variant {
+public:
+	std::variant<std::monostate, double, int64_t, std::string, Symbol, std::shared_ptr<Statement>, std::shared_ptr<Function>> value;
+	Variant()
+	{
+	}
+	Variant(double v) : value(v) {}
+	Variant(int64_t v) : value(v) {}
+	Variant(std::string s) : value(std::string(s)) {}
+	Variant(Symbol const &s) : value(s) {}
+	Variant(std::shared_ptr<Statement> st) : value(st) {}
+	Variant(std::shared_ptr<Function> func) : value(func) {}
+	bool is_monostate() const
+	{
+		return std::holds_alternative<std::monostate>(value);
+	}
+	bool is_f64() const
+	{
+		return std::holds_alternative<double>(value);
+	}
+	bool is_i64() const
+	{
+		return std::holds_alternative<int64_t>(value);
+	}
+	bool is_string() const
+	{
+		return std::holds_alternative<std::string>(value);
+	}
+	bool is_symbol() const
+	{
+		return std::holds_alternative<Symbol>(value);
+	}
+	std::string to_string() const;
+	double to_f64(Context *cx) const;
+	int64_t to_i64(Context *cx) const;
+};
+
+class Context {
+public:
+	std::unordered_map<std::string, std::shared_ptr<Variant>> variables;
+	std::optional<Error> error;
+	int breakable = 0;
+	void push_error(std::string_view msg)
+	{
+		Error e;
+		e.what_ = msg;
+		error = e;
+	}
+	bool has_error() const
+	{
+		return error.has_value();
+	}
+	std::string what_error() const
+	{
+		if (error.has_value()) {
+			return error->what();
+		}
+		return {};
+	}
+	void set_variable(std::string_view name, Variant const &value)
+	{
+		variables[std::string(name)] = std::make_shared<Variant>(value);
+	}
+	Variant get_variable(std::string_view name) const
+	{
+		auto it = variables.find(std::string(name));
+		if (it != variables.end()) {
+			if (it->second) {
+				return *it->second;
+			}
+		}
+		return {};
+	}
+};
+
+std::string Variant::to_string() const
+{
+	if (is_string()) {
+		return std::get<std::string>(value);
+	}
+	if (is_f64()) {
+		char out[50];
+		auto result = std::to_chars(out, out + sizeof(out), std::get<double>(value), std::chars_format::fixed, 6);
+		if (result.ec == std::errc{}) {
+			return std::string(out, result.ptr);
+		}
+	}
+	if (is_i64()) {
+		char out[50];
+		auto result = std::to_chars(out, out + sizeof(out), std::get<int64_t>(value));
+		if (result.ec == std::errc{}) {
+			return std::string(out, result.ptr);
+		}
+	}
+	return {};
+}
+
+double Variant::to_f64(Context *cx) const
+{
+	if (is_f64()) {
+		return std::get<double>(value);
+	}
+	if (is_i64()) {
+		return static_cast<double>(std::get<int64_t>(value));
+	}
+	if (is_string()) {
+		double val = 0;
+		std::string const &str = std::get<std::string>(value);
+		std::string_view s = str;
+		int n;
+		
+		n = parse_number(cx, s.data(), s.data() + s.size(), &val);
+		if (n > 0) {
+			s.remove_prefix(n);
+			
+			n = scan_space(cx, s);
+			if (cx->has_error()) return 0.0;
+			
+			s.remove_prefix(n);
+			if (!s.empty()) {
+				cx->push_error("Unexpected characters after number");
+			}
+			if (!cx->has_error()) {
+				return val;
+			}
+		}
+		return std::nan("");
+	}
+	return 0.0;
+}
+
+int64_t Variant::to_i64(Context *cx) const
+{
+	if (is_i64()) {
+		return std::get<int64_t>(value);
+	}
+	if (is_f64()) {
+		double v = std::get<double>(value);
+		if (!std::isfinite(v) || v < -0x1p63 || v >= 0x1p63) {
+			cx->push_error("Number is outside the integer range");
+			return 0;
+		}
+		return static_cast<int64_t>(v);
+	}
+	if (is_string()) {
+		const std::string &s = std::get<std::string>(value);
+		size_t consumed = 0;
+		bool overflowed = false;
+		int64_t n = toi<int64_t>(s, &consumed, &overflowed);
+		if (overflowed) {
+			cx->push_error("Integer overflow");
+			return 0;
+		}
+		if (consumed == 0 || consumed != s.size()) {
+			cx->push_error("Unexpected characters after integer");
+			return 0;
+		}
+		return n;
+	}
+	if (!is_monostate()) cx->push_error("Cannot convert value to integer");
+	return 0;
+}
+
+int scan_space(Context *cx, char const *begin, char const *end)
+{
+	constexpr bool allow_comment = true;
+	
+	char const *ptr = begin;
+	while (ptr < end) {
+		if (std::isspace(static_cast<unsigned char>(*ptr))) {
+			ptr++;
+			continue;
+		}
+		if (allow_comment && *ptr == '/' && ptr + 1 < end) {
+			if (ptr[1] == '/') {
+				ptr += 2;
+				while (ptr < end && *ptr != '\r' && *ptr != '\n') {
+					ptr++;
+				}
+				continue;
+			}
+			if (ptr[1] == '*') {
+				ptr += 2;
+				while (1) {
+					if (ptr + 1 < end) {
+						if (*ptr == '*' && ptr[1] == '/') {
+							ptr += 2;
+							break;
+						}
+					} else {
+						cx->push_error("unterminated comment");
+						return 0;
+					}
+					ptr++;
+				}
+				continue;
+			}
+		}
+		break;
+	}
+	return int(ptr - begin);
+}
+
+static bool validate_number(char const *start, char const *end, char const **out_end)
+{
+	char const *p = start;
+	if (p < end && *p == '-') {
+		p++;
+	}
+	if (p >= end) {
+		return false;
+	}
+	if (*p == '0') {
+		p++;
+	} else if (*p >= '1' && *p <= '9') {
+		p++;
+		while (p < end && std::isdigit(static_cast<unsigned char>(*p))) {
+			p++;
+		}
+	} else {
+		return false;
+	}
+	if (p < end && *p == '.') {
+		p++;
+		if (p >= end || !std::isdigit(static_cast<unsigned char>(*p))) {
+			return false;
+		}
+		while (p < end && std::isdigit(static_cast<unsigned char>(*p))) {
+			p++;
+		}
+	}
+	if (p < end && (*p == 'e' || *p == 'E')) {
+		p++;
+		if (p < end && (*p == '+' || *p == '-')) {
+			p++;
+		}
+		if (p >= end || !std::isdigit(static_cast<unsigned char>(*p))) {
+			return false;
+		}
+		while (p < end && std::isdigit(static_cast<unsigned char>(*p))) {
+			p++;
+		}
+	}
+	*out_end = p;
+	return true;
+}
+
+int parse_number(Context *cx, char const *begin, char const *end, double *out)
+{
+	constexpr bool allow_special_constant = true;
+	
+	char const *ptr = begin;
+	ptr += scan_space(cx, ptr, end);
+	if (cx->has_error()) return 0;
+	
+	double val = 0;
+	
+	if (allow_special_constant) {
+		char const *p = ptr;
+		bool sign = false;
+		if (p < end && *p == '-') {
+			p++;
+			sign = true;
+		}
+		char const *word = p;
+		while (p < end && std::isalpha(static_cast<unsigned char>(*p))) {
+			p++;
+		}
+		size_t len = p - word;
+		if (len == 8 && std::strncmp(word, "Infinity", 8) == 0) {
+			*out = sign ? -INFINITY : INFINITY;
+			return int(p - begin);
+		}
+		if (len == 3 && std::strncmp(word, "NaN", 3) == 0) {
+			*out = NAN;
+			return int(p - begin);
+		}
+	}
+	
+	char const *start = ptr;
+	char const *num_end = nullptr;
+	if (!validate_number(start, end, &num_end)) {
+		return 0;
+	}
+	ptr = num_end;
+	
+	auto [p2, ec] = std::from_chars(start, ptr, val);
+	if (ec == std::errc{}) {
+		(void)p2;
+		*out = val;
+		return int(ptr - begin);
+	}
+	
+	return 0;
+}
+
+int parse_symbol(Context *cx, char const *begin, char const *end, std::string_view *out)
+{
+	char const *ptr = begin;
+	if (ptr < end) {
+		int c = (unsigned char)*ptr;
+		if (c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_') {
+			ptr++;
+			while (ptr < end) {
+				c = (unsigned char)*ptr;
+				if (c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_') {
+					ptr++;
+				} else {
+					break;
+				}
+			}
+			*out = std::string_view(begin, ptr - begin);
+			return int(ptr - begin);
+		}
+	}
+	return 0;
+}
+
+int parse_symbol(Context *cx, std::string_view s, std::string_view *out)
+{
+	char const *head = s.data();
+	
+	int n;
+	n = scan_space(cx, s);
+	if (cx->has_error()) return 0;
+	s.remove_prefix(n);
+	if (s.empty()) return 0;
+
+	char const *begin = s.data();
+	char const *end = begin + s.size();
+	n = parse_symbol(cx, begin, end, out);
+	s.remove_prefix(n);
+	return s.data() - head;
+}
+
+int parse_string(Context *cx, char const *begin, char const *end, std::string *out)
+{
+	auto push_error = [&cx](std::string const &msg){
+		cx->push_error(msg);
+	};
+	
+	char const *ptr = begin;
+	ptr += scan_space(cx, ptr, end);
+	if (cx->has_error()) return 0;
+	
+	if (ptr < end && *ptr == '\"') {
+		ptr++;
+		std::string s;
+		s.reserve(static_cast<size_t>(end - ptr) + 10);
+		while (ptr < end) {
+			if (*ptr == '\"') {
+				*out = std::move(s);
+				ptr++;
+				return int(ptr - begin);
+			} else if (*ptr == '\\') {
+				ptr++;
+				if (ptr >= end) break;
+				char c = *ptr;
+				switch (c) {
+				case 'b': s.push_back('\b'); ptr++; break;
+				case 'n': s.push_back('\n'); ptr++; break;
+				case 'r': s.push_back('\r'); ptr++; break;
+				case 'f': s.push_back('\f'); ptr++; break;
+				case 't': s.push_back('\t'); ptr++; break;
+				case 'v': s.push_back('\v'); ptr++; break;
+				case '\\':
+				case '\"':
+					s.push_back(c); ptr++;
+					break;
+				case 'u':
+					{
+						ptr++;
+						auto parse_hex4 = [&](char const *p, uint32_t *out_unicode) -> int {
+							if (p + 4 > end) return 0;
+							for (int i = 0; i < 4; i++) {
+								if (!std::isxdigit(static_cast<unsigned char>(p[i]))) return 0;
+							}
+							char tmp[5] = { p[0], p[1], p[2], p[3], 0 };
+							*out_unicode = static_cast<uint32_t>(std::strtol(tmp, nullptr, 16));
+							return 4;
+						};
+						uint32_t unicode = 0;
+						int n = parse_hex4(ptr, &unicode);
+						if (n == 0) {
+							push_error("invalid unicode escape");
+							return 0;
+						}
+						ptr += n;
+						if (unicode >= 0xd800 && unicode < 0xdc00) {
+							uint32_t surrogate = 0;
+							if (ptr + 5 < end && ptr[0] == '\\' && ptr[1] == 'u') {
+								int n2 = parse_hex4(ptr + 2, &surrogate);
+								if (n2 == 4 && surrogate >= 0xdc00 && surrogate < 0xe000) {
+									ptr += 6;
+									unicode = ((unicode - 0xd800) << 10) + (surrogate - 0xdc00) + 0x10000;
+								} else {
+									push_error("invalid surrogate pair");
+									return 0;
+								}
+							} else {
+								push_error("unpaired high surrogate");
+								return 0;
+							}
+						} else if (unicode >= 0xdc00 && unicode < 0xe000) {
+							push_error("unpaired low surrogate");
+							return 0;
+						}
+						if (unicode >= 0x110000) {
+							push_error("invalid unicode code point");
+							return 0;
+						}
+						if (unicode < 0x80) {
+							s.push_back(static_cast<char>(unicode));
+						} else if (unicode < 0x800) {
+							s.push_back(static_cast<char>(((unicode >> 6) & 0x1f) | 0xc0));
+							s.push_back(static_cast<char>((unicode & 0x3f) | 0x80));
+						} else if (unicode < 0x10000) {
+							s.push_back(static_cast<char>(((unicode >> 12) & 0x0f) | 0xe0));
+							s.push_back(static_cast<char>(((unicode >> 6) & 0x3f) | 0x80));
+							s.push_back(static_cast<char>((unicode & 0x3f) | 0x80));
+						} else {
+							s.push_back(static_cast<char>(((unicode >> 18) & 0x07) | 0xf0));
+							s.push_back(static_cast<char>(((unicode >> 12) & 0x3f) | 0x80));
+							s.push_back(static_cast<char>(((unicode >> 6) & 0x3f) | 0x80));
+							s.push_back(static_cast<char>((unicode & 0x3f) | 0x80));
+						}
+						break;
+					}
+				default:
+					s.push_back(c);
+					ptr++;
+					break;
+				}
+			} else {
+				s.push_back(*ptr);
+				ptr++;
+			}
+		}
+	}
+	return 0; // unexpected end of string
+}
+
+
+static constexpr std::string_view op_add = "+";
+static constexpr std::string_view op_sub = "-";
+static constexpr std::string_view op_mul = "*";
+static constexpr std::string_view op_div = "/";
+static constexpr std::string_view op_eq = "==";
+static constexpr std::string_view op_ne = "!=";
+static constexpr std::string_view op_lt = "<";
+static constexpr std::string_view op_gt = ">";
+static constexpr std::string_view op_le = "<=";
+static constexpr std::string_view op_ge = ">=";
+static constexpr std::string_view op_assign = "=";
+
+static constexpr std::string_view kw_if = "if";
+static constexpr std::string_view kw_else = "else";
+static constexpr std::string_view kw_for = "for";
+static constexpr std::string_view kw_while = "while";
+static constexpr std::string_view kw_do = "do";
+static constexpr std::string_view kw_break = "break";
+
+static constexpr std::string_view fn_sqrt = "sqrt";
+static constexpr std::string_view fn_hypot = "hypot";
+static constexpr std::string_view fn_print = "print";
+static constexpr std::string_view fn_println = "println";
+static constexpr std::string_view fn_eprint = "eprint";
+static constexpr std::string_view fn_eprintln = "eprintln";
+static constexpr std::string_view fn_printf = "printf";
+static constexpr std::string_view fn_eprintf = "eprintf";
+static constexpr std::string_view fn_sprintf = "sprintf";
+
+class Operator {
+private:
+	uintptr_t id_;
+	int priority_;
+#ifndef NDEBUG
+	std::string name_;
+#endif
+public:
+	Operator()
+		: id_((uintptr_t)op_add.data())
+		, priority_(1)
+#ifndef NDEBUG
+		, name_(op_add)
+#endif
+	{
+	}
+	Operator(std::string_view op, int priority)
+		: id_((uintptr_t)op.data())
+		, priority_(priority)
+#ifndef NDEBUG
+		, name_(op)
+#endif
+	{
+	}
+	int priority() const
+	{
+		return priority_;
+	}
+	bool operator == (std::string_view op) const
+	{
+		return id_ == (uintptr_t)op.data();
+	}
+	bool operator != (std::string_view op) const
+	{
+		return id_ != (uintptr_t)op.data();
+	}
+	bool operator < (uintptr_t other) const
+	{
+		return id_ < (uintptr_t)other;
+	}
+	size_t hash() const
+	{
+		return std::hash<uintptr_t>()(id_);
+	}
+};
+namespace std {
+template<> struct hash<Operator> {
+	size_t operator()(Operator const &op) const
+	{
+		return op.hash();
+	}
+};
+}
+
+class Block;
+
+class ControlFlowIf {
+public:
+	std::shared_ptr<Block> then_block;
+	std::shared_ptr<Block> else_block;
+	
+};
+
+class ControlFlowFor {
+public:
+	std::shared_ptr<Block> init_expr;
+	std::shared_ptr<Block> cond_expr;
+	std::shared_ptr<Block> update_expr;
+	std::shared_ptr<Block> body_block;
+};
+
+class ControlFlowWhile {
+public:
+	std::shared_ptr<Block> cond_expr;
+	std::shared_ptr<Block> body_block;
+};
+
+class ControlFlowDoWhile {
+public:
+	std::shared_ptr<Block> body_block;
+	std::shared_ptr<Block> cond_expr;
+};
+
+class ControlFlowBreak {
+};
+
+class Statement {
+private:
+public:
+	struct Instruction {
+		Operator op;
+		Variant operand;
+		std::variant<std::monostate, std::shared_ptr<ControlFlowIf>, std::shared_ptr<ControlFlowFor>, std::shared_ptr<ControlFlowWhile>, std::shared_ptr<ControlFlowDoWhile>, std::shared_ptr<ControlFlowBreak>> control_flow;
+		Instruction() = default;
+		Instruction(Operator op, Variant operand)
+			: op(op)
+			, operand(operand)
+		{}
+	};
+	std::vector<Instruction> instructions;
+};
+
+class Block {
+public:
+	std::vector<Statement> statements;
+	Block() = default;
+	Block(Statement const &st)
+	{
+		statements.push_back(st);
+	}
+};
+
+enum EvalStatus {
+	Return,
+	Break,
+	Error,
+};
+std::tuple<EvalStatus, Variant> eval(Context *cx, Block const &block);
+
+Variant lib_math_sqrt(Context *cx, std::vector<Statement> const &args)
+{
+	if (args.size() != 1) {
+		cx->push_error("sqrt() takes exactly one argument");
+		return {};
+	}
+	auto [status, arg1] = eval(cx, args.front());
+	double v = arg1.to_f64(cx);
+	if (cx->has_error()) return {};
+	if (v < 0.0) {
+		cx->push_error("Cannot take square root of negative number");
+		return std::nan("");
+	}
+	return std::sqrt(v);
+}
+
+Variant lib_math_hypot(Context *cx, std::vector<Statement> const &args)
+{
+	if (args.size() != 2) {
+		cx->push_error("hypot() takes exactly two arguments");
+		return {};
+	}
+	auto [stat1, arg1] = eval(cx, args[0]);
+	auto [stat2, arg2] = eval(cx, args[1]);
+	double x = arg1.to_f64(cx);
+	if (cx->has_error()) return {};
+	double y = arg2.to_f64(cx);
+	if (cx->has_error()) return {};
+	return std::hypot(x, y);
+}
+
+static std::string sprint_(Context *cx, std::vector<Statement> const &args, bool ln)
+{
+	std::string line;
+	for (size_t i = 0; i < args.size(); i++) {
+		auto [stat, arg] = eval(cx, args[i]);
+		if (cx->has_error()) return {};
+		if (i != 0) {
+			line += ' ';
+		}
+		line += arg.to_string();
+	}
+	if (ln) {
+		line += '\n';
+	}
+	return line;	
+}
+
+Variant lib_std_print(Context *cx, std::vector<Statement> const &args)
+{
+	std::string line = sprint_(cx, args, false);
+	fwrite(line.c_str(), 1, line.size(), stdout);
+	return (int64_t)line.size();
+}
+
+Variant lib_std_println(Context *cx, std::vector<Statement> const &args)
+{
+	std::string line = sprint_(cx, args, true);
+	fwrite(line.c_str(), 1, line.size(), stdout);
+	return (int64_t)line.size();
+}
+
+Variant lib_std_eprint(Context *cx, std::vector<Statement> const &args)
+{
+	std::string line = sprint_(cx, args, false);
+	fwrite(line.c_str(), 1, line.size(), stderr);
+	return (int64_t)line.size();
+}
+
+Variant lib_std_eprintln(Context *cx, std::vector<Statement> const &args)
+{
+	std::string line = sprint_(cx, args, true);
+	fwrite(line.c_str(), 1, line.size(), stderr);
+	return (int64_t)line.size();
+}
+
+static std::string printf_(Context *cx, std::vector<Statement> const &args)
+{
+	fmt f;
+	std::string s;
+	if (args.size() > 0) {
+		auto [stat, arg] = eval(cx, args[0]);
+		if (cx->has_error()) return {};
+		s = arg.to_string();
+	}
+	f.reset(0, s);
+	for (size_t i = 1; i < args.size(); i++) {
+		auto [stat, arg] = eval(cx, args[i]);
+		if (cx->has_error()) return {};
+		f.arg(arg.to_string());
+	}
+	return f.str();
+}
+
+Variant lib_std_printf(Context *cx, std::vector<Statement> const &args)
+{
+	std::string line = printf_(cx, args);
+	fwrite(line.c_str(), 1, line.size(), stdout);
+	return (int64_t)line.size();
+}
+
+Variant lib_std_eprintf(Context *cx, std::vector<Statement> const &args)
+{
+	std::string line = printf_(cx, args);
+	fwrite(line.c_str(), 1, line.size(), stderr);
+	return (int64_t)line.size();
+}
+
+Variant lib_std_sprintf(Context *cx, std::vector<Statement> const &args)
+{
+	std::string line = printf_(cx, args);
+	return Variant(line);
+}
+
+typedef Variant (*function_t)(Context *cx, std::vector<Statement> const &args);
+
+std::unordered_map<std::string_view, function_t> const function_map = {
+{ fn_sqrt, lib_math_sqrt },
+{ fn_hypot, lib_math_hypot },
+{ fn_print, lib_std_print },
+{ fn_println, lib_std_println },
+{ fn_eprint, lib_std_eprint },
+{ fn_eprintln, lib_std_eprintln },
+{ fn_printf, lib_std_printf },
+{ fn_eprintf, lib_std_eprintf },
+{ fn_sprintf, lib_std_sprintf },
+};
+
+int parse_formula(Context *cx, std::string_view s, int current_priority, Statement *st);
+
+static int64_t i64_from_bits(uint64_t bits)
+{
+	if (bits <= uint64_t(std::numeric_limits<int64_t>::max())) {
+		return static_cast<int64_t>(bits);
+	}
+	return -1 - static_cast<int64_t>(~bits);
+}
+
+int parse_factor(Context *cx, std::string_view s, Variant *var)
+{
+	char const *head = s.data();
+	auto Done = [&](){
+		return s.data() - head;
+	};
+	int n;
+	n = scan_space(cx, s);
+	if (cx->has_error()) return 0;
+	s.remove_prefix(n);
+	
+	if (s.empty()) {
+		cx->push_error("Unexpected end of input");
+		return 0;
+	}
+	if (s[0] == '(') {
+		s.remove_prefix(1);
+		std::shared_ptr<Statement> st = std::make_shared<Statement>();
+		int n = parse_formula(cx, s, 0, st.get());
+		if (n == 0) return 0;
+		s.remove_prefix(n);
+		n = scan_space(cx, s);
+		if (cx->has_error()) return 0;
+		s.remove_prefix(n);
+		if (s.empty() || s[0] != ')') {
+			cx->push_error("Expected closing parenthesis");
+			return 0;
+		}
+		s.remove_prefix(1);
+		*var = st;
+		return Done();
+	}
+	
+	if (s.size() > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+		std::string_view t = s;
+		t.remove_prefix(2);
+		size_t m = 0;
+		bool overflowed = false;
+		uint64_t v = toi<uint64_t, 16>(t, &m, &overflowed);
+		if (overflowed) {
+			cx->push_error("Integer overflow");
+			return 0;
+		}
+		if (m > 0) {
+			n = int(m);
+			t.remove_prefix(n);
+			*var = i64_from_bits(v);
+			s = t;
+			return Done();
+		}
+	}
+	
+	char const *begin = s.data();
+	char const *end = begin + s.size();
+	// A minus before hexadecimal is an operator applied to the bit-pattern literal.
+	bool const negative_hex = s.size() > 3 && s[0] == '-' && s[1] == '0' && (s[2] == 'x' || s[2] == 'X');
+	if (!negative_hex) {
+		char const *number_end = nullptr;
+		if (validate_number(begin, end, &number_end)) {
+			std::string_view token(begin, number_end - begin);
+			if (token.find_first_of(".eE") == std::string_view::npos) {
+				int64_t integer = 0;
+				auto [next, ec] = std::from_chars(begin, number_end, integer);
+				if (ec == std::errc::result_out_of_range) {
+					cx->push_error("Integer overflow");
+					return 0;
+				}
+				if (ec == std::errc{} && next == number_end) {
+					s.remove_prefix(token.size());
+					*var = integer;
+					return Done();
+				}
+			}
+		}
+
+		double val = 0;
+		n = parse_number(cx, begin, end, &val);
+		if (n > 0) {
+			s.remove_prefix(n);
+			*var = val;
+			return Done();
+		}
+	}
+	
+	{
+		std::string_view symbol;
+		n = parse_symbol(cx, begin, end, &symbol);
+		if (cx->has_error()) return 0;
+		if (n > 0) {
+			s.remove_prefix(n);
+			if (!s.empty()) {
+				if (s[0] == '(') {
+					s.remove_prefix(1);
+					std::shared_ptr<Function> func = std::make_shared<Function>();
+					while (1) {
+						Statement st;
+						int n = parse_formula(cx, s, 0, &st);
+						if (n == 0) return 0;
+						s.remove_prefix(n);
+						n = scan_space(cx, s);
+						if (cx->has_error()) return 0;
+						s.remove_prefix(n);
+						func->args.push_back(std::move(st));
+						if (!s.empty() && s[0] == ',') {
+							s.remove_prefix(1);
+							continue;
+						} else {
+							break;
+						}
+					}
+					if (s.empty() || s[0] != ')') {
+						cx->push_error("Expected closing parenthesis");
+						return 0;
+					}
+					s.remove_prefix(1);
+					func->symbol = std::string(symbol);
+					*var = func;
+					return Done();
+				} else {
+					Symbol sym;
+					sym.name = std::string(symbol);
+					*var = sym;
+					return Done();
+				}
+			}
+			var->value = symbol;
+			return Done();
+		}
+	}	
+	
+	{
+		std::string str;
+		n = parse_string(cx, begin, end, &str);
+		if (cx->has_error()) return 0;
+		if (n > 0) {
+			s.remove_prefix(n);
+			var->value = str;
+			return Done();
+		}
+	}	
+	
+	if (s[0] == '-') {
+		s.remove_prefix(1);
+		Variant var2;
+		n = parse_factor(cx, s, &var2);
+		if (cx->has_error()) {
+			return 0;
+		}
+		if (n > 0) {
+			s.remove_prefix(n);
+			std::shared_ptr<Statement> st = std::make_shared<Statement>();
+			st->instructions.emplace_back(Operator(op_sub, 1), var2);
+			*var = st;
+			return Done();
+		}
+	}
+	
+	if (!cx->has_error()) {
+		cx->push_error("Unexpected token");
+	}
+	return 0;
+}
+
+bool starts_with(std::string_view s, std::string_view t)
+{
+	return s.size() >= t.size() && std::equal(t.begin(), t.end(), s.begin());
+}
+
+int parse_binary_operator(Context *cx, std::string_view s, Operator *op)
+{
+	char const *begin = s.data();
+	char const *end = begin + s.size();
+	int n = scan_space(cx, begin, end);
+	if (cx->has_error()) return 0;
+	begin += n;
+	std::string_view token(begin, end - begin);
+	if (begin < end) {
+		if (begin + 1 < end) {
+			if (starts_with(token, op_eq)) {
+				*op = Operator(op_eq, 2);
+				return n + 2;
+			}
+			if (starts_with(token, op_ne)) {
+				*op = Operator(op_ne, 2);
+				return n + 2;
+			}			
+			if (starts_with(token, op_le)) {
+				*op = Operator(op_le, 2);
+				return n + 2;
+			}
+			if (starts_with(token, op_ge)) {
+				*op = Operator(op_ge, 2);
+				return n + 2;
+			}			
+		}
+		if (*begin == '=') {
+			*op = Operator(op_assign, 1);
+			return n + 1;
+		}
+		if (*begin == '+') {
+			*op = Operator(op_add, 3);
+			return n + 1;
+		}
+		if (*begin == '-') {
+			*op = Operator(op_sub, 3);
+			return n + 1;
+		}
+		if (*begin == '*') {
+			*op = Operator(op_mul, 4);
+			return n + 1;
+		}
+		if (*begin == '/') {
+			*op = Operator(op_div, 4);
+			return n + 1;
+		}
+		if (*begin == '<') {
+			*op = Operator(op_lt, 2);
+			return n + 1;
+		}
+		if (*begin == '>') {
+			*op = Operator(op_lt, 2);
+			return n + 1;
+		}
+	}
+	return 0;
+}
+
+int parse_formula(Context *cx, std::string_view s, int current_priority, Statement *st)
+{
+	char const *head = s.data();
+	if (current_priority != 0) {
+		Variant var;
+		int n = parse_factor(cx, s, &var);
+		if (cx->has_error()) {
+			return 0;
+		}
+		s.remove_prefix(n);
+		st->instructions.emplace_back(Operator(), var);
+	}
+	Operator op;
+	while (1) {
+		if (current_priority != 0) {
+			int n = parse_binary_operator(cx, s, &op);
+			if (cx->has_error()) {
+				return 0;
+			}
+			if (n == 0) break;
+			if (current_priority > op.priority()) break;
+			s.remove_prefix(n);
+		}
+		{
+			std::shared_ptr<Statement> operand = std::make_shared<Statement>();
+			int n = parse_formula(cx, s, op.priority() + 1, operand.get());
+			if (cx->has_error()) {
+				return 0;
+			}
+			if (n == 0) return 0;
+			s.remove_prefix(n);
+			current_priority = op.priority();
+			st->instructions.emplace_back(op, Variant(operand));
+		}
+	}
+	
+	{
+		int n = scan_space(cx, s);
+		if (cx->has_error()) return 0;
+		s.remove_prefix(n);
+	}
+	
+	{
+		size_t i = st->instructions.size();
+		while (i > 0) {
+			i--;
+			if (st->instructions[i].op == op_add) {
+				Variant const &operand = st->instructions[i].operand;
+				if (std::shared_ptr<Statement> const *p = std::get_if<std::shared_ptr<Statement>>(&operand.value)) {
+					if (p->get()->instructions.empty()) {
+						st->instructions.erase(st->instructions.begin() + i);
+					} else if (p->get()->instructions.size() == 1 && p->get()->instructions.front().op == op_add) {
+						Variant operand2 = std::move(p->get()->instructions.front().operand);
+						st->instructions[i].operand = std::move(operand2);
+					}
+				}
+			}
+		}
+	}
+	
+	return s.data() - head;
+}
+
+bool accept_next_char(Context *cx, std::string_view *s, char c)
+{
+	int n = scan_space(cx, *s);
+	if (cx->has_error()) return 0;
+	s->remove_prefix(n);
+
+	if (!s->empty() && (*s)[0] == c) {
+		s->remove_prefix(1);
+		return true;
+	}
+	return false;
+}
+
+int parse_block(Context *cx, std::string_view s, Block *block);
+
+int parse_statement(Context *cx, std::string_view s, Statement *st)
+{
+	char const *head = s.data();
+	int n;
+	n = scan_space(cx, s);
+	if (cx->has_error()) return 0;
+	s.remove_prefix(n);
+	if (s.empty()) return 0;
+	
+	std::string_view sym;
+	n = parse_symbol(cx, s, &sym);
+	if (n > 0 && sym == kw_if) {
+		s.remove_prefix(n);
+		if (!accept_next_char(cx, &s, '(')) {
+			cx->push_error("Expected '(' after 'if'");
+			return 0;
+		}
+		std::shared_ptr<Statement> st_cond = std::make_shared<Statement>();
+		n = parse_statement(cx, s, st_cond.get());
+		if (cx->has_error()) return 0;
+		s.remove_prefix(n);
+		if (!accept_next_char(cx, &s, ')')) {
+			cx->push_error("Expected ')' after condition");
+			return 0;
+		}
+		std::shared_ptr<Block> bl_then = std::make_shared<Block>();
+		n = parse_block(cx, s, bl_then.get());
+		if (cx->has_error()) return 0;
+		s.remove_prefix(n);
+		n = parse_symbol(cx, s, &sym);
+		if (n > 0 && sym == kw_else) {
+			s.remove_prefix(n);
+			std::shared_ptr<Block> bl_else = std::make_shared<Block>();
+			n = parse_block(cx, s, bl_else.get());
+			if (cx->has_error()) return 0;
+			s.remove_prefix(n);
+			std::shared_ptr<ControlFlowIf> cf_if = std::make_shared<ControlFlowIf>();
+			cf_if->then_block = bl_then;
+			cf_if->else_block = bl_else;
+			Variant cond_var = st_cond;
+			st->instructions.emplace_back(Operator(kw_if, 0), cond_var);
+			st->instructions.back().control_flow = cf_if;
+			return s.data() - head;
+		} else { // Only 'if' without 'else'
+			std::shared_ptr<ControlFlowIf> cf_if = std::make_shared<ControlFlowIf>();
+			cf_if->then_block = bl_then;
+			Variant cond_var = st_cond;
+			st->instructions.emplace_back(Operator(kw_if, 0), cond_var);
+			st->instructions.back().control_flow = cf_if;
+			return s.data() - head;
+		}
+	} else if (n > 0 && sym == kw_while) {
+		s.remove_prefix(n);
+		if (!accept_next_char(cx, &s, '(')) {
+			cx->push_error("Expected '(' after 'while'");
+			return 0;
+		}
+		Statement st_cond;
+		n = parse_formula(cx, s, 0, &st_cond);
+		if (cx->has_error()) return 0;
+		s.remove_prefix(n);
+		if (!accept_next_char(cx, &s, ')')) {
+			cx->push_error("Expected ')' after 'while' condition");
+			return 0;
+		}
+		std::shared_ptr<Block> block = std::make_shared<Block>();
+		n = parse_block(cx, s, block.get());
+		if (cx->has_error()) return 0;
+		s.remove_prefix(n);
+		std::shared_ptr<ControlFlowWhile> cf_while = std::make_shared<ControlFlowWhile>();
+		cf_while->cond_expr = std::make_shared<Block>(st_cond);
+		cf_while->body_block = block;
+		st->instructions.emplace_back(Operator(kw_while, 0), Variant{});
+		st->instructions.back().control_flow = cf_while;
+		return s.data() - head;
+	} else if (n > 0 && sym == kw_do) {
+		s.remove_prefix(n);
+		std::shared_ptr<Block> block = std::make_shared<Block>();
+		n = parse_block(cx, s, block.get());
+		if (cx->has_error()) return 0;
+		s.remove_prefix(n);
+		n = parse_symbol(cx, s, &sym);
+		if (n > 0 && sym == kw_while) {
+			s.remove_prefix(n);
+			if (!accept_next_char(cx, &s, '(')) {
+				cx->push_error("Expected '(' after 'while'");
+				return 0;
+			}
+			Statement st_cond;
+			n = parse_formula(cx, s, 0, &st_cond);
+			if (cx->has_error()) return 0;
+			s.remove_prefix(n);
+			if (!accept_next_char(cx, &s, ')')) {
+				cx->push_error("Expected ')' after 'while' condition");
+				return 0;
+			}
+			if (!accept_next_char(cx, &s, ';')) {
+				cx->push_error("Expected ';' after 'do-while' statement");
+				return 0;
+			}
+			std::shared_ptr<ControlFlowDoWhile> cf_dowhile = std::make_shared<ControlFlowDoWhile>();
+			cf_dowhile->body_block = block;
+			cf_dowhile->cond_expr = std::make_shared<Block>(st_cond);
+			st->instructions.emplace_back(Operator(kw_do, 0), Variant{});
+			st->instructions.back().control_flow = cf_dowhile;
+			return s.data() - head;
+		} else {
+			cx->push_error("Expected 'while' after 'do' block");
+			return 0;
+		}		
+	} else if (n > 0 && sym == kw_for) {
+		s.remove_prefix(n);
+		if (!accept_next_char(cx, &s, '(')) {
+			cx->push_error("Expected '(' after 'for'");
+			return 0;
+		}
+		Statement st_init;
+		n = parse_formula(cx, s, 0, &st_init);
+		if (cx->has_error()) return 0;
+		s.remove_prefix(n);
+		if (!accept_next_char(cx, &s, ';')) {
+			cx->push_error("Expected ';' after 'for' initialization");
+			return 0;
+		}
+		Statement st_cond;
+		n = parse_formula(cx, s, 0, &st_cond);
+		if (cx->has_error()) return 0;
+		s.remove_prefix(n);
+		if (!accept_next_char(cx, &s, ';')) {
+			cx->push_error("Expected ';' after 'for' condition");
+			return 0;
+		}
+		Statement st_update;
+		n = parse_formula(cx, s, 0, &st_update);
+		if (cx->has_error()) return 0;
+		s.remove_prefix(n);
+		if (!accept_next_char(cx, &s, ')')) {
+			cx->push_error("Expected ')' after 'for' update");
+			return 0;
+		}
+		std::shared_ptr<Block> block = std::make_shared<Block>();
+		n = parse_block(cx, s, block.get());
+		if (cx->has_error()) return 0;
+		s.remove_prefix(n);
+		
+		std::shared_ptr<ControlFlowFor> cf_for = std::make_shared<ControlFlowFor>();
+		cf_for->init_expr = std::make_shared<Block>(st_init);
+		cf_for->cond_expr = std::make_shared<Block>(st_cond);
+		cf_for->update_expr = std::make_shared<Block>(st_update);
+		cf_for->body_block = block;
+		st->instructions.emplace_back(Operator(kw_for, 0), Variant{});
+		st->instructions.back().control_flow = cf_for;
+		return s.data() - head;
+	} else if (n > 0 && sym == kw_break) {
+		s.remove_prefix(n);
+		std::shared_ptr<ControlFlowBreak> cf_break = std::make_shared<ControlFlowBreak>();
+		st->instructions.emplace_back(Operator(kw_break, 0), Variant{});
+		st->instructions.back().control_flow = cf_break;
+		(void)accept_next_char(cx, &s, ';');
+		return s.data() - head;
+	}
+	
+	n = parse_formula(cx, s, 0, st);
+	s.remove_prefix(n);
+	(void)accept_next_char(cx, &s, ';');
+	return s.data() - head;	
+}
+
+int parse_block(Context *cx, std::string_view s, Block *block)
+{
+	*block = {};
+	char const *head = s.data();
+	
+	if (accept_next_char(cx, &s, '{')) {
+		while (!accept_next_char(cx, &s, '}')) {
+			Statement st;
+			int n = parse_statement(cx, s, &st);
+			if (cx->has_error()) return 0;
+			if (n == 0) {
+				cx->push_error("Expected '}' to close block");
+				return 0;
+			}
+			s.remove_prefix(n);
+			block->statements.push_back(std::move(st));
+		}
+	} else {
+		Statement st;
+		int n = parse_statement(cx, s, &st);
+		if (cx->has_error()) return 0;
+		s.remove_prefix(n);
+		block->statements.push_back(std::move(st));
+	}
+	return s.data() - head;
+}
+
+EvalStatus eval2(Context *cx, Statement const &st, Variant *left);
+
+Variant rvalue(Context *cx, Variant const &v)
+{
+	int i = v.value.index();
+	if (Symbol const *p = std::get_if<Symbol>(&v.value)) {
+		return cx->get_variable(p->name);
+	} else if (std::shared_ptr<Statement> const *p = std::get_if<std::shared_ptr<Statement>>(&v.value)) {
+		Variant ret;
+		eval2(cx, *p->get(), &ret);
+		return ret;
+	}
+	return v;
+}
+
+bool boolean_cast(Context *cx, Variant const &v)
+{
+	Variant right = rvalue(cx, v);
+	if (right.is_i64()) {
+		return right.to_i64(cx) != 0;
+	} else if (right.is_f64()) {
+		return right.to_f64(cx) != 0.0;
+	} else if (right.is_string()) {
+		return !right.to_string().empty();
+	} else if (right.is_monostate()) {
+		return false;
+	} else {
+		cx->push_error("Invalid condition type");
+	}
+	return false;	
+}
+
+EvalStatus eval2(Context *cx, Statement const &st, Variant *left)
+{
+	for (Statement::Instruction const &f : st.instructions) {
+		if (f.op == kw_if) {
+			std::shared_ptr<ControlFlowIf> const &cf_if = *std::get_if<std::shared_ptr<ControlFlowIf>>(&f.control_flow);
+			bool b = boolean_cast(cx, f.operand);
+			if (b) {
+				if (cf_if->then_block) {
+					auto [stat, val] = eval(cx, *cf_if->then_block);
+					if (stat == Break) return stat;
+				}
+			} else {
+				if (cf_if->else_block) {
+					auto [stat, val] = eval(cx, *cf_if->else_block);
+					if (stat == Break) return stat;
+				}
+			}
+			continue;
+		}
+		if (f.op == kw_for) {
+			std::shared_ptr<ControlFlowFor> const &cf_for = *std::get_if<std::shared_ptr<ControlFlowFor>>(&f.control_flow);
+			if (cf_for->init_expr) {
+				eval(cx, *cf_for->init_expr);
+			}
+			cx->breakable++;
+			while (1) {
+				auto [stat, val] = eval(cx, *cf_for->cond_expr);
+				if (!boolean_cast(cx, val)) break;
+				auto [stat2, val2] = eval(cx, *cf_for->body_block);
+				if (stat2 == Break) {
+					break;
+				}
+				eval(cx, *cf_for->update_expr);
+			}
+			cx->breakable--;
+			continue;
+		}
+		if (f.op == kw_while) {
+			std::shared_ptr<ControlFlowWhile> const &cf_for = *std::get_if<std::shared_ptr<ControlFlowWhile>>(&f.control_flow);
+			cx->breakable++;
+			while (1) {
+				auto [stat, val] = eval(cx, *cf_for->cond_expr);
+				if (!boolean_cast(cx, val)) break;
+				auto [stat2, val2] = eval(cx, *cf_for->body_block);
+				if (stat2 == Break) {
+					break;
+				}
+			}
+			cx->breakable--;
+			continue;
+		}
+		if (f.op == kw_do) {
+			std::shared_ptr<ControlFlowDoWhile> const &cf_for = *std::get_if<std::shared_ptr<ControlFlowDoWhile>>(&f.control_flow);
+			cx->breakable++;
+			while (1) {
+				auto [stat2, val2] = eval(cx, *cf_for->body_block);
+				if (stat2 == Break) {
+					break;
+				}
+				auto [stat, val] = eval(cx, *cf_for->cond_expr);
+				if (!boolean_cast(cx, val)) break;
+			}
+			cx->breakable--;
+			continue;			
+		}
+		if (f.op == kw_break) {
+			std::shared_ptr<ControlFlowBreak> const &cf_break = *std::get_if<std::shared_ptr<ControlFlowBreak>>(&f.control_flow);
+			if (cx->breakable > 0) {
+				return Break;
+			} else {
+				cx->push_error("Break statement not within a loop");
+				return Error;
+			}
+		}
+		Variant right = f.operand;
+		if (std::shared_ptr<Statement> const *p = std::get_if<std::shared_ptr<Statement>>(&right.value)) {
+			auto [stat, val] = eval(cx, *p->get());
+			right = val;
+		} else if (std::shared_ptr<Function> const *p = std::get_if<std::shared_ptr<Function>>(&right.value)) {
+			Function *func = p->get();
+			auto it = function_map.find(func->symbol);
+			if (it != function_map.end()) {
+				right = it->second(cx, func->args);
+			} else {
+				cx->push_error("Unknown function: " + func->symbol);
+				return Error;
+			}
+		}
+		if (cx->has_error()) {
+			return Error;
+		}
+		if (f.op != op_assign && !left->is_monostate()) {
+			*left = rvalue(cx, *left);
+			right = rvalue(cx, right);
+		}
+		if (f.op == op_assign) {
+			if (Symbol *p = std::get_if<Symbol>(&left->value)) {
+				if (std::shared_ptr<Variant> lvalue = p->lvalue.lock()) {
+					*lvalue = right;
+				}
+			} else {
+				cx->push_error("Left-hand side of assignment must be a variable");
+				return Error;
+			}
+			*left = right;
+		} else if ((left->is_monostate() || left->is_string()) && right.is_string()) {
+			std::string x = rvalue(cx, *left).to_string();
+			std::string y = rvalue(cx, right).to_string();
+			if (f.op == op_add) {
+				left->value = x + y;
+			} else if (f.op == op_sub) {
+				cx->push_error("Cannot subtract strings");
+			} else if (f.op == op_mul) {
+				cx->push_error("Cannot multiply strings");
+			} else if (f.op == op_div) {
+				left->value = joinpath(x, y);
+			}
+		} else if ((left->is_monostate() || left->is_i64()) && right.is_i64()) {
+			int64_t x = rvalue(cx, *left).to_i64(cx);
+			int64_t y = rvalue(cx, right).to_i64(cx);
+			int64_t result = 0;
+			if (f.op == op_add) {
+				if (!checked_add(x, y, &result)) {
+					cx->push_error("Integer overflow");
+					return Error;
+				}
+			} else if (f.op == op_sub) {
+				if (!checked_sub(x, y, &result)) {
+					cx->push_error("Integer overflow");
+					return Error;
+				}
+			} else if (f.op == op_mul) {
+				if (!checked_mul(x, y, &result)) {
+					cx->push_error("Integer overflow");
+					return Error;
+				}
+			} else if (f.op == op_div) {
+				if (y == 0) {
+					cx->push_error("Division by zero");
+					return Error;
+				}
+				if (x == std::numeric_limits<int64_t>::min() && y == -1) {
+					cx->push_error("Integer overflow");
+					return Error;
+				}
+				result = x / y;
+			} else if (f.op == op_eq) {
+				result = (x == y) ? 1 : 0;
+			} else if (f.op == op_ne) {
+				result = (x != y) ? 1 : 0;
+			} else if (f.op == op_lt) {
+				result = (x < y) ? 1 : 0;
+			} else if (f.op == op_le) {
+				result = (x <= y) ? 1 : 0;
+			} else if (f.op == op_gt) {
+				result = (x > y) ? 1 : 0;
+			} else if (f.op == op_ge) {
+				result = (x >= y) ? 1 : 0;
+			}
+			left->value = result;
+		} else if ((left->is_monostate() || left->is_f64() || left->is_i64()) && (right.is_f64() || right.is_i64())) {
+			double x = rvalue(cx, *left).to_f64(cx);
+			double y = rvalue(cx, right).to_f64(cx);
+			if (std::isnan(x) || std::isnan(y)) {
+				left->value = std::nan("");
+				break;
+			}
+			if (f.op == op_add) {
+				left->value = x + y;
+			} else if (f.op == op_sub) {
+				left->value = x - y;
+			} else if (f.op == op_mul) {
+				left->value = x * y;
+			} else if (f.op == op_div) {
+				if (y == 0.0) {
+					cx->push_error("Division by zero");
+					return Error;
+				}
+				left->value = x / y;
+			} else if (f.op == op_eq) {
+				left->value = (x == y) ? 1 : 0;
+			} else if (f.op == op_ne) {
+				left->value = (x != y) ? 1 : 0;
+			} else if (f.op == op_lt) {
+				left->value = (x < y) ? 1 : 0;
+			} else if (f.op == op_le) {
+				left->value = (x <= y) ? 1 : 0;
+			} else if (f.op == op_gt) {
+				left->value = (x > y) ? 1 : 0;
+			} else if (f.op == op_ge) {
+				left->value = (x >= y) ? 1 : 0;
+			}
+		} else if (left->is_monostate() && right.is_monostate()) {
+			// nop
+		} else if (right.is_symbol()) {
+			if (Symbol *p = std::get_if<Symbol>(&right.value)) {
+				auto it = cx->variables.find(p->name);
+				if (it != cx->variables.end()) {
+					p->lvalue = it->second;
+				} else {
+					cx->push_error("Undefined variable: " + p->name);
+					return Error;
+				}
+			}
+			*left = right;
+		} else {
+			cx->push_error("Type mismatch: cannot operate on different types");
+		}
+	}
+	return Return;
+}
+
+std::tuple<EvalStatus, Variant> eval(Context *cx, Block const &block)
+{
+	Variant left;
+	for (Statement const &st : block.statements) {
+		left = {};
+		auto status = eval2(cx, st, &left);
+		if (status == Break) {
+			return {status, {}};
+		}
+	}
+	return {Return, left};
+}
+
+Variant calc(Context *cx, std::string_view s)
+{
+	int n;
+	Block block;
+	while (1) {
+		Statement st;
+		n = parse_statement(cx, s, &st);
+		if (cx->has_error()) break;
+		if (n == 0) break;
+		s.remove_prefix(n);
+		block.statements.push_back(std::move(st));
+	}
+	n = scan_space(cx, s);
+	if (cx->has_error()) return {};
+	s.remove_prefix(n);
+	if (!s.empty()) {
+		cx->push_error("Unexpected characters at the end of input");
+		return {};
+	}
+	auto [stat, val] = eval(cx, block);
+	return val;
+}
+
+double calc_f64(std::string_view s)
+{
+	Context cx;
+	Variant var = calc(&cx, s);
+	if (cx.has_error()) {
+		fprintf(stderr, "error: %s\n", cx.what_error().c_str());
+		return std::nan("");
+	}
+	return var.to_f64(&cx);
+}
+
+std::optional<int64_t> calc_i64(std::string_view s)
+{
+	Context cx;
+	Variant var = calc(&cx, s);
+	if (cx.has_error()) {
+		fprintf(stderr, "error: %s\n", cx.what_error().c_str());
+		return std::nullopt;
+	}
+	int64_t value = var.to_i64(&cx);
+	if (cx.has_error()) {
+		fprintf(stderr, "error: %s\n", cx.what_error().c_str());
+		return std::nullopt;
+	}
+	return value;
+}
+
+std::string calc_string(std::string_view s)
+{
+	Context cx;
+	Variant var = calc(&cx, s);
+	if (cx.has_error()) {
+		fprintf(stderr, "error: %s\n", cx.what_error().c_str());
+		return {};
+	}
+	return var.to_string();
+}
+
+TEST(Calc, Double)
+{
+	EXPECT_EQ(calc_f64("42"), 42);
+	EXPECT_EQ(calc_f64("42 "), 42);
+	EXPECT_EQ(calc_f64("-42"), -42);
+	EXPECT_EQ(calc_f64("(42)"), 42);
+	EXPECT_EQ(calc_f64("-(42)"), -42);
+	EXPECT_EQ(calc_f64("-(42) - 3"), -45);
+	EXPECT_EQ(calc_f64("3-(42)"), -39);
+	EXPECT_EQ(calc_f64("- (42)"), -42);
+	EXPECT_EQ(calc_f64("-(-42)"), 42);
+	EXPECT_EQ(calc_f64("--(2)"), 2);
+	EXPECT_EQ(calc_f64("-(2 - 5)"), 3);
+	EXPECT_EQ(calc_f64("-(2 + 3) * 4"), -20);
+	EXPECT_EQ(calc_f64("3--(2)"), 5);
+	EXPECT_EQ(calc_f64("  -(42)"), -42);
+	EXPECT_EQ(calc_f64("2 * -(3 + 4)"), -14);
+	EXPECT_EQ(calc_f64("10 - -(2 + 3)"), 15);
+	EXPECT_EQ(calc_f64("10 - 2 - 1"), 7);
+	EXPECT_EQ(calc_f64("10 - 2 + 1"), 9);
+	EXPECT_EQ(calc_f64("8 / 4 / 2"), 1);
+	EXPECT_EQ(calc_f64("20 / 5 * 2"), 8);
+	EXPECT_EQ(calc_f64("2 * 3 + 4"), 10);
+	EXPECT_EQ(calc_f64("2 + 3 * 4"), 14);
+	EXPECT_EQ(calc_f64("2 + 3 * (4 + 5) + 6"), 35);
+	EXPECT_EQ(calc_f64("2 + (3 + 4) * 5 + 6"), 43);
+	EXPECT_EQ(calc_f64("(2 + 3) + 4 * 5 + 6"), 31);
+	EXPECT_EQ(calc_f64("(2 + 3) + 4 * (5 + 6)"), 49);
+	EXPECT_EQ(calc_f64("(2 + 3) * 4 * (5 + 6)"), 220);
+	EXPECT_EQ(calc_f64("-2 * (3 + 4)"), -14);
+	EXPECT_EQ(calc_f64("2 * (3 + (4 * 5))"), 46);
+	EXPECT_EQ(calc_f64("1.5 + 2.5"), 4);
+	EXPECT_EQ(calc_f64("1e2 / 4"), 25);
+	EXPECT_EQ(calc_f64("0x10 + 2"), 18);
+	EXPECT_EQ(calc_f64(" \t2 + 3\n"), 5);
+	EXPECT_EQ(calc_f64("2 /* comment */ + 3 // tail"), 5);
+	
+	EXPECT_EQ(calc_i64("0x0123"), 291);
+	EXPECT_EQ(calc_i64("0x0abc"), 2748);
+	
+	EXPECT_TRUE(std::isnan(calc_f64("1+2+3z")));
+	EXPECT_TRUE(std::isnan(calc_f64("1/0")));
+	// EXPECT_TRUE(std::isnan(calc_f64("abc")));
+	EXPECT_TRUE(std::isnan(calc_f64("1+")));
+	EXPECT_TRUE(std::isnan(calc_f64("(1+2")));
+	// EXPECT_TRUE(std::isnan(calc_f64("1 2")));
+	
+}
+
+TEST(Calc, String)
+{
+	EXPECT_EQ(calc_string(R"--("abc" + "def")--"), "abcdef");
+	EXPECT_EQ(calc_string(R"--("abc" / "def")--"), "abc/def");
+	EXPECT_EQ(calc_string(R"--("abc/" / "/def")--"), "abc/def");
+	EXPECT_EQ(calc_string(R"--("/" / "etc")--"), "/etc");
+	EXPECT_EQ(calc_string(R"--("" / "etc")--"), "/etc");
+	EXPECT_EQ(calc_string(R"--("/etc" / "")--"), "/etc/");
+	EXPECT_EQ(calc_string(R"--("/etc" / "foo")--"), "/etc/foo");
+	EXPECT_EQ(calc_string(R"--("/etc" / "foo" / "bar")--"), "/etc/foo/bar");
+	EXPECT_EQ(calc_string(R"--("//abc//" / "//def//")--"), "//abc/def//");
+}
+
+TEST(Calc, TypeErrors)
+{
+	{ Context cx; calc(&cx, R"--("a" + 1)--"); EXPECT_TRUE(cx.has_error()); }
+	{ Context cx; calc(&cx, R"--(1 + "a")--"); EXPECT_TRUE(cx.has_error()); }
+	{ Context cx; calc(&cx, R"--("a" - "b")--"); EXPECT_TRUE(cx.has_error()); }
+	{ Context cx; calc(&cx, R"--("a" * "b")--"); EXPECT_TRUE(cx.has_error()); }
+	{ Context cx; calc(&cx, R"--(-"a")--"); EXPECT_TRUE(cx.has_error()); }
+}
+
+TEST(Calc, ErrorResult)
+{
+	// { Context cx; calc(&cx, "abc"); EXPECT_TRUE(cx.has_error()); }
+	{ Context cx; calc(&cx, "NaN"); EXPECT_FALSE(cx.has_error()); }
+}
+
+TEST(Calc, NestedParseError)
+{
+	Context cx;
+	Statement st;
+	parse_statement(&cx, "(1+)", &st);
+	EXPECT_TRUE(cx.has_error());
+}
+
+TEST(Calc, UnclosedComment)
+{
+	EXPECT_TRUE(std::isnan(calc_f64("1/*")));
+}
+
+TEST(Calc, HexRange)
+{
+	EXPECT_EQ(calc_i64("0x8000000000000000"), std::numeric_limits<int64_t>::min());
+	EXPECT_EQ(calc_i64("-0x10"), -16);
+	EXPECT_EQ(calc_i64("-0xFF"), -255);
+	EXPECT_EQ(calc_i64("0xFFFFFFFFFFFFFFFF"), -1);
+	EXPECT_EQ(calc_i64("-0xFFFFFFFFFFFFFFFF"), 1);
+	{ Context cx; calc(&cx, "0x10000000000000000"); EXPECT_EQ(cx.what_error(), "Integer overflow"); }
+	{ Context cx; calc(&cx, "0xInfinity"); EXPECT_TRUE(cx.has_error()); }
+	{ Context cx; calc(&cx, "-0x8000000000000000"); EXPECT_EQ(cx.what_error(), "Integer overflow"); }
+}
+
+TEST(Calc, IntegerDivisionByZero)
+{
+	Context cx;
+	calc(&cx, "0x1 / 0x0");
+	EXPECT_EQ(cx.what_error(), "Division by zero");
+}
+
+TEST(Calc, IntegerDivision)
+{
+	EXPECT_EQ(calc_i64("7 / 3"), 2);
+	EXPECT_EQ(calc_i64("-7 / 3"), -2);
+	EXPECT_EQ(calc_f64("1 / 2.0"), 0.5);
+}
+
+TEST(Calc, IntegerArithmeticOverflow)
+{
+	for (std::string_view expression : {
+		"0x7FFFFFFFFFFFFFFF + 0x1",
+		"0x8000000000000000 + -1",
+		"0x8000000000000000 - 0x1",
+		"0x7FFFFFFFFFFFFFFF - -1",
+		"0x4000000000000000 * 0x2",
+		"0x8000000000000000 * -1",
+		"0x8000000000000000 * 2",
+		"0x7FFFFFFFFFFFFFFF * -2",
+		"0x8000000000000000 / -0x1"
+	}) {
+		Context cx;
+		calc(&cx, expression);
+		EXPECT_EQ(cx.what_error(), "Integer overflow") << expression;
+	}
+	EXPECT_FALSE(calc_i64("0x7FFFFFFFFFFFFFFF + 1").has_value());
+}
+
+TEST(Calc, IntegerArithmeticBounds)
+{
+	EXPECT_EQ(calc_i64("0x7FFFFFFFFFFFFFFF + 0"), std::numeric_limits<int64_t>::max());
+	EXPECT_EQ(calc_i64("0x8000000000000000 + 0"), std::numeric_limits<int64_t>::min());
+	EXPECT_EQ(calc_i64("0x8000000000000000 - 0"), std::numeric_limits<int64_t>::min());
+	EXPECT_EQ(calc_i64("0x7FFFFFFFFFFFFFFF - 0"), std::numeric_limits<int64_t>::max());
+	EXPECT_EQ(calc_i64("0x8000000000000000 * 1"), std::numeric_limits<int64_t>::min());
+	EXPECT_EQ(calc_i64("0x8000000000000000 * 0"), std::optional<int64_t>(0));
+	EXPECT_EQ(calc_i64("0x8000000000000000 / 1"), std::numeric_limits<int64_t>::min());
+}
+
+TEST(Calc, IntegerConversionRange)
+{
+	{ Context cx; Variant v(std::nan("")); (void)v.to_i64(&cx); EXPECT_TRUE(cx.has_error()); }
+	{ Context cx; Variant v(9223372036854775808.0); (void)v.to_i64(&cx); EXPECT_TRUE(cx.has_error()); }
+	{ Context cx; Variant v; v.value = std::string{}; (void)v.to_i64(&cx); EXPECT_TRUE(cx.has_error()); }
+	{ Context cx; Variant v(-0x1p63); EXPECT_EQ(v.to_i64(&cx), std::numeric_limits<int64_t>::min()); EXPECT_FALSE(cx.has_error()); }
+	{ Context cx; Variant v(1.9); EXPECT_EQ(v.to_i64(&cx), 1); EXPECT_FALSE(cx.has_error()); }
+	EXPECT_FALSE(calc_i64("NaN").has_value());
+	EXPECT_FALSE(calc_i64("9223372036854775808").has_value());
+	EXPECT_EQ(calc_i64("9223372036854775807"), std::numeric_limits<int64_t>::max());
+	EXPECT_EQ(calc_i64("-9223372036854775808"), std::numeric_limits<int64_t>::min());
+	{ Context cx; EXPECT_TRUE(calc(&cx, "42").is_i64()); }
+	{ Context cx; EXPECT_TRUE(calc(&cx, "42.0").is_f64()); }
+}
+
+TEST(Calc, Function)
+{
+	EXPECT_EQ(calc_f64("sqrt(4)"), 2);
+	EXPECT_EQ(calc_f64("sqrt(2+7)"), 3);
+	EXPECT_EQ(calc_f64("sqrt(4+3*4)"), 4);
+	EXPECT_EQ(calc_f64("1 + sqrt(2+7)"), 4);
+	EXPECT_EQ(calc_f64("sqrt(2+7) + 1"), 4);
+	EXPECT_EQ(calc_f64("2 * sqrt(2+7)"), 6);
+	EXPECT_EQ(calc_f64("sqrt(2+7) * 4"), 12);
+	EXPECT_EQ(calc_f64("sqrt(2+7) + sqrt(4+3*4)"), 7);
+	EXPECT_EQ(calc_f64("sqrt(2+7) * sqrt(4+3*4)"), 12);
+	EXPECT_EQ(calc_f64("sqrt(4*4) / sqrt(2*2)"), 2);
+	EXPECT_EQ(calc_f64("sqrt(\"9\")"), 3);
+	EXPECT_EQ(calc_f64("sqrt(\"9 \")"), 3);
+	EXPECT_EQ(calc_f64("sqrt(\" 9\")"), 3);
+	
+	EXPECT_EQ(calc_f64("hypot(3, 4)"), 5);
+	
+	EXPECT_EQ(calc_string(R"--(sprintf("[%d]\n", 3 + 4))--"), "[7]\n");
+	
+	EXPECT_TRUE(std::isnan(calc_f64("sqrt(-1)")));
+	EXPECT_TRUE(std::isnan(calc_f64(R"--(sqrt(\"9z\"))--")));
+
+	{
+		Context cx;
+		cx.set_variable("x", (double)0);
+		Variant v = calc(&cx, R"--(x = 42)--");
+		Variant x = cx.get_variable("x");
+		EXPECT_EQ(x.to_f64(&cx), 42);
+	}
+	
+	{
+		Context cx;
+		cx.set_variable("x", (double)0);
+		cx.set_variable("y", (double)0);
+		Variant v = calc(&cx, R"--(x = 42; y = 57;)--");
+		Variant x = cx.get_variable("x");
+		EXPECT_EQ(x.to_f64(&cx), 42);
+	}
+}
+
+TEST(Calc, Assign)
+{
+	{
+		Context cx;
+		cx.set_variable("z", (double)0);
+		Variant v = calc(&cx, R"--(z = 42 + 57)--");
+		double z = cx.get_variable("z").to_f64(&cx);
+		EXPECT_EQ(z, 99);
+		EXPECT_EQ(v.to_f64(&cx), 99);
+	}
+	{
+		Context cx;
+		cx.set_variable("x", (double)42);
+		cx.set_variable("y", (double)57);
+		cx.set_variable("z", (double)0);
+		Variant v = calc(&cx, R"--(z = x + y)--");
+		double x = cx.get_variable("x").to_f64(&cx);
+		double y = cx.get_variable("y").to_f64(&cx);
+		double z = cx.get_variable("z").to_f64(&cx);
+		EXPECT_EQ(x, 42);
+		EXPECT_EQ(y, 57);
+		EXPECT_EQ(z, 99);
+		EXPECT_EQ(v.to_f64(&cx), 99);
+	}
+}
+
+TEST(Calc, If)
+{
+	{
+		Context cx;
+		cx.set_variable("z", (double)0);
+		Variant v = calc(&cx, R"--(
+if (1) {
+	z = 12;
+} else {
+	z = 34;
+}
+)--");
+		double z = cx.get_variable("z").to_f64(&cx);
+		EXPECT_EQ(z, 12);
+	}
+	{
+		Context cx;
+		cx.set_variable("z", (double)0);
+		Variant v = calc(&cx, R"--(
+if (1)
+	z = 12;
+else
+	z = 34;
+)--");
+		double z = cx.get_variable("z").to_f64(&cx);
+		EXPECT_EQ(z, 12);
+	}
+	{
+		Context cx;
+		cx.set_variable("z", (double)0);
+		Variant v = calc(&cx, R"--(
+if (0) {
+	z = 12;
+} else {
+	z = 34;
+}
+)--");
+		double z = cx.get_variable("z").to_f64(&cx);
+		EXPECT_EQ(z, 34);
+	}
+	{
+		Context cx;
+		cx.set_variable("z", (double)0);
+		Variant v = calc(&cx, R"--(
+if (0)
+	z = 12;
+else
+	z = 34;
+)--");
+		double z = cx.get_variable("z").to_f64(&cx);
+		EXPECT_EQ(z, 34);
+	}
+	{
+		Context cx;
+		cx.set_variable("z", (double)0);
+		Variant v = calc(&cx, R"--(
+if (0)
+	z = 12;
+else if (1)
+	z = 34;
+else
+	z = 56;
+)--");
+		double z = cx.get_variable("z").to_f64(&cx);
+		EXPECT_EQ(z, 34);
+	}
+	{
+		Context cx;
+		cx.set_variable("z", (double)0);
+		Variant v = calc(&cx, R"--(
+if (0)
+	z = 12;
+else if (0)
+	z = 34;
+else
+	z = 56;
+)--");
+		double z = cx.get_variable("z").to_f64(&cx);
+		EXPECT_EQ(z, 56);
+	}
+}
+
+TEST(Calc, For)
+{
+	{
+		Context cx;
+		cx.set_variable("z", (double)0);
+		cx.set_variable("i", (double)0);
+		Variant v = calc(&cx, R"--(
+for (i = 0; i < 100; i = i + 1) {
+	z = z + i + 1;
+}
+)--");
+		double z = cx.get_variable("z").to_f64(&cx);
+		EXPECT_EQ(z, 5050);
+	}
+	{
+		Context cx;
+		cx.set_variable("z", (double)0);
+		cx.set_variable("i", (double)0);
+		Variant v = calc(&cx, R"--(
+for (i = 0; i < 200; i = i + 1) {
+	if (i == 100) {
+		break;
+	}
+	z = z + i + 1;
+}
+)--");
+		double z = cx.get_variable("z").to_f64(&cx);
+		EXPECT_EQ(z, 5050);		
+	}
+}
+
+TEST(Calc, While)
+{
+	{
+		Context cx;
+		cx.set_variable("z", (double)0);
+		cx.set_variable("i", (double)0);
+		Variant v = calc(&cx, R"--(
+i = 0;
+while (i < 100) {
+	z = z + i + 1;
+	i = i + 1;
+}
+)--");
+		double z = cx.get_variable("z").to_f64(&cx);
+		EXPECT_EQ(z, 5050);
+	}
+	{
+		Context cx;
+		cx.set_variable("z", (double)0);
+		cx.set_variable("i", (double)0);
+		Variant v = calc(&cx, R"--(
+i = 0;
+while (i < 200) {
+	if (i == 100) {
+		break;
+	}
+	z = z + i + 1;
+	i = i + 1;
+}
+)--");
+		double z = cx.get_variable("z").to_f64(&cx);
+		EXPECT_EQ(z, 5050);
+	}
+}
+
+TEST(Calc, DoWhile)
+{
+	{
+		Context cx;
+		cx.set_variable("z", (double)0);
+		cx.set_variable("i", (double)0);
+		Variant v = calc(&cx, R"--(
+i = 0;
+do {
+	i = i + 1;
+	z = z + i;
+} while (i < 100);
+)--");
+		double z = cx.get_variable("z").to_f64(&cx);
+		EXPECT_EQ(z, 5050);
+	}
+	{
+		Context cx;
+		cx.set_variable("z", (double)0);
+		cx.set_variable("i", (double)0);
+		Variant v = calc(&cx, R"--(
+i = 0;
+do {
+	i = i + 1;
+	z = z + i;
+	if (i == 100) {
+		break;
+	}
+} while (i < 200);
+)--");
+		double z = cx.get_variable("z").to_f64(&cx);
+		EXPECT_EQ(z, 5050);
+	}
+}
+
+TEST(Calc, UnclosedBlock)
+{
+	for (std::string_view source : {"if (1) { 2;", "while (0) {", "if (1) {}"}) {
+		Context cx;
+		calc(&cx, source);
+		EXPECT_EQ(cx.has_error(), source != "if (1) {}") << source;
+	}
+}
+
+TEST(Calc, BreakAfterLoop)
+{
+	for (std::string_view loop : {
+		"for (i = 0; i < 0; i = i + 1) {}",
+		"while (0) {}",
+		"do {} while (0);"
+	}) {
+		Context cx;
+		calc(&cx, std::string(loop) + " break;");
+		EXPECT_EQ(cx.what_error(), "Break statement not within a loop") << loop;
+	}
+}
+
+void debug1()
+{
+}
+
+int main(int argc, char **argv)
+{
+	if (1) {
+		debug1();
+	}
+	
+	::testing::InitGoogleTest(&argc, argv);
+	int ret = RUN_ALL_TESTS();
+	
+	return ret;
+}
+
