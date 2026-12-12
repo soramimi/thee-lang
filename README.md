@@ -24,6 +24,10 @@ while (i < 3) {
 
 解析と評価は [src/main.cpp](src/main.cpp) にあり、`calc(Context *, std::string_view)` でエラーを `Context` に記録します。テストも同じファイルの `TEST(Calc, ...)` にあります。補助コードは [src/checked_operator.h](src/checked_operator.h)、[src/fmt.h](src/fmt.h)、[src/toi.h](src/toi.h)、[src/joinpath.h](src/joinpath.h) などです。
 
+## 変数宣言
+
+`i64`、`f64`、`string` は初期化と代入のたびに宣言型へ変換します。変換に失敗すると評価を中断し、宣言中の変数は登録せず、代入先の値は維持します。`auto` は代入ごとに値の型を引き継ぎます。`auto x; x = 42; x = "abc";` のように後から初期化したり型を変更したりできます。
+
 ## ビルドとテスト
 
 以下は C++17 対応の GCC と GoogleTest のヘッダー・ライブラリを使うビルド手順です。リポジトリのルートから実行します。
