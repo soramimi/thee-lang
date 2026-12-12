@@ -1276,6 +1276,10 @@ int parse_block(Context *cx, std::string_view s, Block *block)
 		Statement st;
 		int n = parse_statement(cx, s, &st);
 		if (cx->has_error()) return 0;
+		if (n == 0) {
+			cx->push_error("Expected statement or block");
+			return 0;
+		}
 		s.remove_prefix(n);
 		block->statements.push_back(std::move(st));
 	}
@@ -2034,6 +2038,22 @@ TEST(Calc, BreakAfterLoop)
 	}
 }
 
+TEST(Calc, MissingBody)
+{
+	for (auto source : {"if (1)", "if (0) x = 1; else", "while (0)", "while (1)",
+						"for (x = 0; x < 1; x = x + 1)"}) {
+		Context cx;
+		Statement st;
+		EXPECT_EQ(parse_statement(&cx, source, &st), 0) << source;
+		EXPECT_TRUE(cx.has_error()) << source;
+	}
+	Context cx;
+	cx.set_variable("x", int64_t{1});
+	calc(&cx, "if (1) {} while (x) x = 0;");
+	EXPECT_FALSE(cx.has_error());
+	EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 0);
+}
+
 void debug1()
 {
 }
@@ -2049,4 +2069,3 @@ int main(int argc, char **argv)
 	
 	return ret;
 }
-
