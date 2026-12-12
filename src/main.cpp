@@ -1695,7 +1695,7 @@ TEST(Calc, TypeErrors)
 
 TEST(Calc, ErrorResult)
 {
-	// { Context cx; calc(&cx, "abc"); EXPECT_TRUE(cx.has_error()); }
+	{ Context cx; calc(&cx, "abc"); EXPECT_EQ(cx.what_error(), "Undefined variable: abc"); }
 	{ Context cx; calc(&cx, "NaN"); EXPECT_FALSE(cx.has_error()); }
 }
 
@@ -2179,6 +2179,168 @@ TEST(Calc, LargeFloatOutput)
 		EXPECT_EQ(end, s.data() + s.size());
 		EXPECT_EQ(parsed, v);
 	}
+}
+
+TEST(Calc, ComparisonTruthTable)
+{
+	struct Comparison {
+		const char *op;
+		int less, equal, greater;
+	};
+	const Comparison cases[] = {
+		{"==", 0, 1, 0}, {"!=", 1, 0, 1},
+		{"<",  1, 0, 0}, {"<=", 1, 1, 0},
+		{">",  0, 0, 1}, {">=", 0, 1, 1},
+	};
+	for (auto const &test : cases) {
+		auto check = [&](std::string lhs, std::string rhs, int expected) {
+			auto expression = lhs + " " + test.op + " " + rhs;
+			SCOPED_TRACE(expression);
+			Context cx;
+			auto result = calc(&cx, expression);
+			ASSERT_FALSE(cx.has_error()) << cx.what_error();
+			ASSERT_TRUE(result.is_i64());
+			EXPECT_EQ(result.to_i64(&cx), expected);
+		};
+		check("9007199254740992", "9007199254740993", test.less);
+		check("-1", "-1", test.equal);
+		check("2", "-1", test.greater);
+		check("-1.5", "-1", test.less);
+		check("2", "2.0", test.equal);
+		check("2.5", "2.0", test.greater);
+		check(R"("a")", R"("ab")", test.less);
+		check(R"("")", R"("")", test.equal);
+		check(R"("b")", R"("aa")", test.greater);
+	}
+}
+
+TEST(Calc, SignedDivisionAndZero)
+{
+	EXPECT_EQ(calc_i64("7 / -3"), -2);
+	EXPECT_EQ(calc_i64("-7 / -3"), 2);
+	EXPECT_EQ(calc_i64("-1 / 2"), 0);
+	EXPECT_EQ(calc_i64("0 / -1"), 0);
+	EXPECT_EQ(calc_i64("1 / 0"), std::nullopt);
+	EXPECT_EQ(calc_i64("-9223372036854775808 / -1"), std::nullopt);
+	EXPECT_EQ(calc_i64("-9223372036854775809"), std::nullopt);
+	EXPECT_EQ(calc_f64("7 / -2.0"), -3.5);
+}
+
+TEST(Calc, UnicodeEscapes)
+{
+	EXPECT_EQ(calc_string(R"("\u0041\u00E9\u3042\uD83D\uDE00")"), "A\xC3\xA9\xE3\x81\x82\xF0\x9F\x98\x80");
+	EXPECT_EQ(calc_string(R"("a\u0000b")"), std::string("a\0b", 3));
+	EXPECT_EQ(calc_string(R"("\uD800\uDC00\uDBFF\uDFFF")"), "\xF0\x90\x80\x80\xF4\x8F\xBF\xBF");
+}
+
+TEST(Calc, InvalidUnicodeEscapes)
+{
+	for (auto source : {R"("\u12")", R"("\u12g4")", R"("\uD800")",
+						R"("\uDC00")", R"("\uD800\u0041")", R"("\uD800\uD800")"}) {
+		Context cx;
+		calc(&cx, source);
+		EXPECT_TRUE(cx.has_error()) << source;
+	}
+}
+
+TEST(Calc, CopyVariablePreservesType)
+{
+	Context cx;
+	cx.set_variable("x", int64_t{0});
+	cx.set_variable("y", 2.5);
+	auto number = calc(&cx, "x = y; y = 0; -x");
+	ASSERT_FALSE(cx.has_error()) << cx.what_error();
+	ASSERT_TRUE(number.is_f64());
+	EXPECT_EQ(number.to_f64(&cx), -2.5);
+	EXPECT_EQ(cx.get_variable("x").to_f64(&cx), 2.5);
+
+	auto text = calc(&cx, R"(y = "old"; x = y; y = "new"; x)");
+	ASSERT_FALSE(cx.has_error()) << cx.what_error();
+	ASSERT_TRUE(text.is_string());
+	EXPECT_EQ(text.to_string(), "old");
+	EXPECT_EQ(cx.get_variable("y").to_string(), "new");
+}
+
+TEST(Calc, FunctionArgumentSideEffects)
+{
+	Context cx;
+	cx.set_variable("x", int64_t{3});
+	auto result = calc(&cx, "hypot(x, x = x + 1)");
+	ASSERT_FALSE(cx.has_error()) << cx.what_error();
+	EXPECT_EQ(result.to_f64(&cx), 5.0);
+	EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 4);
+
+	calc(&cx, "hypot(1 / 0, x = 99)");
+	EXPECT_EQ(cx.what_error(), "Division by zero");
+	EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 4);
+}
+
+TEST(Calc, LoopErrorStopsSideEffects)
+{
+	struct Case {
+		const char *source;
+		int expected;
+	};
+	const Case cases[] = {
+		{"for (x = 1 / 0; x < 2; x = x + 1) x = 2;", 0},
+		{"for (x = 1; 1 / 0; x = 3) x = 2;", 1},
+		{"for (x = 1; x < 2; x = 3) x = 1 / 0;", 1},
+		{"for (x = 1; x < 2; x = 1 / 0) x = 2;", 2},
+		{"while (1 / 0) x = 1;", 0},
+		{"do { x = 1; } while (1 / 0);", 1},
+		{"while (1) { do { x = 1; x = 1 / 0; } while (0); x = 2; break; }", 1},
+	};
+	for (auto const &test : cases) {
+		SCOPED_TRACE(test.source);
+		Context cx;
+		cx.set_variable("x", int64_t{0});
+		calc(&cx, std::string(test.source) + " x = 99;");
+		EXPECT_EQ(cx.what_error(), "Division by zero");
+		EXPECT_EQ(cx.breakable, 0);
+		auto x = cx.get_variable("x");
+		ASSERT_TRUE(x.is_i64());
+		EXPECT_EQ(x.to_i64(&cx), test.expected);
+	}
+}
+
+TEST(Calc, BreakSkipsUpdateAndCondition)
+{
+	Context cx;
+	cx.set_variable("x", int64_t{0});
+	calc(&cx, "for (x = 1; x < 3; x = 1 / 0) { if (x == 1) break; }"
+	          "do { x = x + 1; break; } while (1 / 0);");
+	EXPECT_FALSE(cx.has_error()) << cx.what_error();
+	EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 2);
+	EXPECT_EQ(cx.breakable, 0);
+}
+
+TEST(Calc, ParseFailurePreventsExecution)
+{
+	for (auto source : {"if (1) /* missing body */", "while (0) // missing body",
+						"if (1) { if (0) {} else }", "do {} while (", "sqrt(1,)", "1 /*"}) {
+		Context cx;
+		cx.set_variable("x", int64_t{7});
+		calc(&cx, std::string("x = 42; ") + source);
+		EXPECT_TRUE(cx.has_error()) << source;
+		EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 7) << source;
+	}
+}
+
+TEST(Calc, FloatOutputBufferBoundary)
+{
+	// 2^140 has 43 decimal digits. The decimal point and six zeros fill 50 bytes.
+	const std::string expected = "1393796574908163946345982392040522594123776.000000";
+	EXPECT_EQ(Variant(0x1p140).to_string(), expected);
+	EXPECT_EQ(Variant(-0x1p140).to_string(), "-" + expected);
+
+	Context cx;
+	cx.set_variable("x", -0x1p140);
+	testing::internal::CaptureStdout();
+	auto count = calc(&cx, "println(x)");
+	auto output = testing::internal::GetCapturedStdout();
+	ASSERT_FALSE(cx.has_error()) << cx.what_error();
+	EXPECT_EQ(output, "-" + expected + "\n");
+	EXPECT_EQ(count.to_i64(&cx), 52);
 }
 
 void debug1()
