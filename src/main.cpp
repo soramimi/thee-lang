@@ -1293,7 +1293,6 @@ EvalStatus eval2(Context *cx, Statement const &st, Variant *left);
 
 Variant rvalue(Context *cx, Variant const &v)
 {
-	int i = v.value.index();
 	if (Symbol const *p = std::get_if<Symbol>(&v.value)) {
 		return cx->get_variable(p->name);
 	} else if (std::shared_ptr<Statement> const *p = std::get_if<std::shared_ptr<Statement>>(&v.value)) {
@@ -1400,6 +1399,7 @@ EvalStatus eval2(Context *cx, Statement const &st, Variant *left)
 			right = rvalue(cx, right);
 		}
 		if (f.op == op_assign) {
+			right = rvalue(cx, right);
 			if (Symbol *p = std::get_if<Symbol>(&left->value)) {
 				if (std::shared_ptr<Variant> lvalue = p->lvalue.lock()) {
 					*lvalue = right;
@@ -1552,7 +1552,7 @@ Variant calc(Context *cx, std::string_view s)
 		return {};
 	}
 	auto [stat, val] = eval(cx, block);
-	return val;
+	return stat == Error ? Variant{} : rvalue(cx, val);
 }
 
 double calc_f64(std::string_view s)
@@ -2075,6 +2075,22 @@ TEST(Calc, GreaterThan)
 	EXPECT_EQ(calc_i64("1.0 > 2.0"), 0);
 	EXPECT_EQ(calc_i64("2.0 > 2"), 0);
 	EXPECT_EQ(calc_i64("2 >= 2"), 1);
+}
+
+TEST(Calc, CopyVariable)
+{
+	Context cx;
+	cx.set_variable("x", int64_t{9});
+	cx.set_variable("y", int64_t{2});
+	Variant result = calc(&cx, "x = y; y = 7; x + 1");
+	ASSERT_FALSE(cx.has_error()) << cx.what_error();
+	EXPECT_EQ(result.to_i64(&cx), 3);
+	EXPECT_TRUE(cx.get_variable("x").is_i64());
+	EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 2);
+	EXPECT_EQ(calc(&cx, "x").to_i64(&cx), 2);
+	calc(&cx, "x = missing");
+	EXPECT_EQ(cx.what_error(), "Undefined variable: missing");
+	EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 2);
 }
 
 void debug1()
