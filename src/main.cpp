@@ -1425,6 +1425,24 @@ bool boolean_cast(Context *cx, Variant const &v)
 	return false;	
 }
 
+static std::optional<Variant> convert_value(Context *cx, std::string_view type, Variant const &value)
+{
+	Variant result;
+	if (type == kw_f64) {
+		result = value.to_f64(cx);
+	} else if (type == kw_i64) {
+		result = value.to_i64(cx);
+	} else if (type == kw_string) {
+		result = value.to_string();
+	} else if (type == kw_auto) {
+		result = value;
+	} else {
+		cx->push_error("Invalid variable type");
+	}
+	if (cx->has_error()) return std::nullopt;
+	return result;
+}
+
 static EvalStatus eval_loop(Context *cx, Block const &condition, Block const &body, bool run_first, Block const *update = nullptr)
 {
 	while (true) {
@@ -1489,14 +1507,9 @@ EvalStatus eval2(Context *cx, Statement const &st, Variant *left)
 				if (def) {
 					Variant v = rvalue(cx, *def->value);
 					if (cx->has_error()) return Error;
-					if (def->type == kw_f64) {
-						v = v.to_f64(cx);
-					} else if (def->type == kw_i64) {
-						v = v.to_i64(cx);
-					} else if (def->type == kw_string) {
-						v = v.to_string();
-					}
-					if (cx->has_error()) return Error;
+					auto converted = convert_value(cx, def->type, v);
+					if (!converted) return Error;
+					v = *converted;
 					v.auto_type = def->auto_type;
 					auto it = cx->variables.find(def->name);
 					if (it == cx->variables.end()) {
@@ -1537,25 +1550,14 @@ EvalStatus eval2(Context *cx, Statement const &st, Variant *left)
 			right = rvalue(cx, right);
 			if (Symbol *p = std::get_if<Symbol>(&left->value)) {
 				if (std::shared_ptr<Variant> lvalue = p->lvalue.lock()) {
-					if (lvalue->auto_type) {
-						*lvalue = right;
-						lvalue->auto_type = true;
-					} else {
-						Variant v;
-						if (lvalue->is_f64()) {
-							v = right.to_f64(cx);
-						} else if (lvalue->is_i64()) {
-							v = right.to_i64(cx);
-						} else if (lvalue->is_string()) {
-							v = right.to_string();
-						} else if (lvalue->is_monostate()) {
-							v = {};
-						} else {
-							cx->push_error("Invalid assignment value");
-							return Error;
-						}
-						*lvalue = v;
-					}
+					auto type = lvalue->auto_type ? kw_auto :
+								lvalue->is_i64() ? kw_i64 :
+								lvalue->is_f64() ? kw_f64 :
+								lvalue->is_string() ? kw_string : std::string_view{};
+					auto converted = convert_value(cx, type, right);
+					if (!converted) return Error;
+					converted->auto_type = lvalue->auto_type;
+					*lvalue = *converted;
 				}
 			} else {
 				cx->push_error("Left-hand side of assignment must be a variable");
@@ -2592,6 +2594,17 @@ TEST(Calc, FailedDeclaration)
 		calc(&cx, source);
 		EXPECT_TRUE(cx.has_error()) << source;
 		EXPECT_EQ(cx.variables.count("x"), 0u) << source;
+	}
+}
+
+TEST(Calc, FailedAssignmentPreservesValue)
+{
+	for (auto source : {"i64 x = 7; x = \"abc\";", "i64 x = 7; x = 1e100;",
+						"f64 x = 7; x = \"1x\";"}) {
+		Context cx;
+		calc(&cx, source);
+		EXPECT_TRUE(cx.has_error()) << source;
+		EXPECT_EQ(cx.get_variable("x").to_f64(&cx), 7) << source;
 	}
 }
 
