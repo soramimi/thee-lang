@@ -135,6 +135,7 @@ public:
 	int breakable = 0;
 	void push_error(std::string_view msg)
 	{
+		if (has_error()) return;
 		Error e;
 		e.what_ = msg;
 		error = e;
@@ -435,6 +436,7 @@ int parse_symbol(Context *cx, std::string_view s, std::string_view *out)
 	char const *begin = s.data();
 	char const *end = begin + s.size();
 	n = parse_symbol(cx, begin, end, out);
+	if (n == 0) return 0;
 	s.remove_prefix(n);
 	return s.data() - head;
 }
@@ -1327,6 +1329,7 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 		do {
 			std::string_view name;
 			n = parse_symbol(cx, s, &name);
+			if (cx->has_error()) return 0;
 			if (n == 0) {
 				cx->push_error("Expected symbol after type declaration");
 				return 0;
@@ -1364,6 +1367,7 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 		} while (accept_next_char(cx, &s, ','));
 		if (!accept_next_char(cx, &s, ';')) {
 			cx->push_error("Expected ';' after variable declaration");
+			return 0;
 		}
 		return s.data() - head;
 	}
@@ -2726,6 +2730,26 @@ TEST(Calc, ReservedVariableNames)
 		EXPECT_TRUE(cx.variables.empty());
 	}
 	EXPECT_EQ(calc_i64("i64 if_x = 1, NaN2 = 2, Infinity_ = 3; if_x + NaN2 + Infinity_"), 6);
+}
+
+TEST(Calc, DeclarationSyntaxErrors)
+{
+	for (auto source : {"i64 /*", "i64 x /*", "i64 x, /*", "i64 x = 1 /*"}) {
+		Context cx;
+		calc(&cx, source);
+		EXPECT_EQ(cx.what_error(), "unterminated comment") << source;
+		EXPECT_TRUE(cx.variables.empty());
+	}
+	for (auto source : {"i64 ;", "auto /* gap */ = 1;", "f64 a, ;", "string 1x;"}) {
+		Context cx;
+		calc(&cx, source);
+		EXPECT_EQ(cx.what_error(), "Expected symbol after type declaration") << source;
+		EXPECT_TRUE(cx.variables.empty());
+	}
+	Context cx;
+	calc(&cx, "i64 x = 1");
+	EXPECT_EQ(cx.what_error(), "Expected ';' after variable declaration");
+	EXPECT_TRUE(cx.variables.empty());
 }
 
 void debug1()
