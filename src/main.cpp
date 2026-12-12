@@ -202,6 +202,9 @@ double Variant::to_f64(Context *cx) const
 		int n;
 		
 		n = parse_number(cx, s.data(), s.data() + s.size(), &val);
+		if (n == 0 && !cx->has_error()) {
+			cx->push_error("Invalid floating-point number");
+		}
 		if (n > 0) {
 			s.remove_prefix(n);
 			
@@ -2618,6 +2621,23 @@ TEST(Calc, AutoReassignment)
 	EXPECT_EQ(cx.get_variable("y").to_string(), "abc");
 	EXPECT_TRUE(cx.get_variable("fixed").is_i64());
 	EXPECT_EQ(cx.get_variable("fixed").to_i64(&cx), 3);
+}
+
+TEST(Calc, InvalidFloatText)
+{
+	for (auto source : {R"(f64 x = "abc";)", R"(f64 x = "";)", R"(f64 x = "1e9999";)"}) {
+		Context cx;
+		calc(&cx, source);
+		EXPECT_EQ(cx.what_error(), "Invalid floating-point number") << source;
+		EXPECT_EQ(cx.variables.count("x"), 0u);
+	}
+	Context cx;
+	calc(&cx, R"(f64 x = "NaN", y = " 2.5 ";)");
+	ASSERT_FALSE(cx.has_error()) << cx.what_error();
+	EXPECT_TRUE(std::isnan(cx.get_variable("x").to_f64(&cx)));
+	calc(&cx, R"(y = "abc";)");
+	EXPECT_TRUE(cx.has_error());
+	EXPECT_EQ(cx.get_variable("y").to_f64(&cx), 2.5);
 }
 
 void debug1()
