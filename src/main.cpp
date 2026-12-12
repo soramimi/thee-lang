@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <charconv>
+#include <system_error>
 #include <limits>
 #include <gtest/gtest.h>
 #include <variant>
@@ -134,10 +135,18 @@ std::string Variant::to_string() const
 		return std::get<std::string>(value);
 	}
 	if (is_f64()) {
-		char out[50];
-		auto result = std::to_chars(out, out + sizeof(out), std::get<double>(value), std::chars_format::fixed, 6);
-		if (result.ec == std::errc{}) {
-			return std::string(out, result.ptr);
+		std::string out(50, '\0');
+		for (;;) {
+			auto [end, ec] = std::to_chars(out.data(), out.data() + out.size(),
+										  std::get<double>(value), std::chars_format::fixed, 6);
+			if (ec == std::errc{}) {
+				out.resize(end - out.data());
+				return out;
+			}
+			if (ec != std::errc::value_too_large) {
+				throw std::system_error(std::make_error_code(ec));
+			}
+			out.resize(out.size() * 2);
 		}
 	}
 	if (is_i64()) {
@@ -2155,6 +2164,21 @@ TEST(Calc, StringComparison)
 	calc(&cx, R"(if ("a" == "b") x = 1;)");
 	EXPECT_FALSE(cx.has_error());
 	EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 9);
+}
+
+TEST(Calc, LargeFloatOutput)
+{
+	EXPECT_EQ(Variant(1.5).to_string(), "1.500000");
+	for (double v : {1e100, std::numeric_limits<double>::max(), std::numeric_limits<double>::lowest()}) {
+		auto s = Variant(v).to_string();
+		ASSERT_GE(s.size(), 7u);
+		EXPECT_EQ(s.substr(s.size() - 7), ".000000");
+		double parsed = 0;
+		auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), parsed);
+		EXPECT_EQ(ec, std::errc{});
+		EXPECT_EQ(end, s.data() + s.size());
+		EXPECT_EQ(parsed, v);
+	}
 }
 
 void debug1()
