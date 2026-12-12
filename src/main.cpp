@@ -1430,6 +1430,18 @@ EvalStatus eval2(Context *cx, Statement const &st, Variant *left)
 				return Error;
 			} else if (f.op == op_div) {
 				left->value = joinpath(x, y);
+			} else if (f.op == op_eq) {
+				left->value = int64_t(x == y);
+			} else if (f.op == op_ne) {
+				left->value = int64_t(x != y);
+			} else if (f.op == op_lt) {
+				left->value = int64_t(x < y);
+			} else if (f.op == op_le) {
+				left->value = int64_t(x <= y);
+			} else if (f.op == op_gt) {
+				left->value = int64_t(x > y);
+			} else if (f.op == op_ge) {
+				left->value = int64_t(x >= y);
 			}
 		} else if ((left->is_monostate() || left->is_i64()) && right.is_i64()) {
 			int64_t x = rvalue(cx, *left).to_i64(cx);
@@ -2128,6 +2140,21 @@ TEST(Calc, NegateVariable)
 	cx.set_variable("y", std::numeric_limits<int64_t>::min());
 	calc(&cx, "-y");
 	EXPECT_EQ(cx.what_error(), "Integer overflow");
+}
+
+TEST(Calc, StringComparison)
+{
+	EXPECT_EQ(calc_i64(R"("" == "")"), 1);
+	EXPECT_EQ(calc_i64(R"("a" != "a")"), 0);
+	EXPECT_EQ(calc_i64(R"("a" < "ab")"), 1);
+	EXPECT_EQ(calc_i64(R"("a" <= "a")"), 1);
+	EXPECT_EQ(calc_i64(R"("ab" > "a")"), 1);
+	EXPECT_EQ(calc_i64(R"("" >= "a")"), 0);
+	Context cx;
+	cx.set_variable("x", int64_t{9});
+	calc(&cx, R"(if ("a" == "b") x = 1;)");
+	EXPECT_FALSE(cx.has_error());
+	EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 9);
 }
 
 void debug1()
