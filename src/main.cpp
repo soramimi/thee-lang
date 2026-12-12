@@ -369,7 +369,7 @@ int parse_number(Context *cx, char const *begin, char const *end, double *out)
 			sign = true;
 		}
 		char const *word = p;
-		while (p < end && std::isalpha(static_cast<unsigned char>(*p))) {
+		while (p < end && (std::isalnum(static_cast<unsigned char>(*p)) || *p == '_')) {
 			p++;
 		}
 		size_t len = p - word;
@@ -571,6 +571,13 @@ static constexpr std::string_view kw_f64 = "f64";
 static constexpr std::string_view kw_i64 = "i64";
 static constexpr std::string_view kw_string = "string";
 static constexpr std::string_view kw_auto = "auto";
+
+static bool is_reserved_name(std::string_view name)
+{
+	return name == kw_if || name == kw_else || name == kw_for || name == kw_while ||
+		   name == kw_do || name == kw_break || name == kw_f64 || name == kw_i64 ||
+		   name == kw_string || name == kw_auto || name == "NaN" || name == "Infinity";
+}
 
 static constexpr std::string_view fn_sqrt = "sqrt";
 static constexpr std::string_view fn_hypot = "hypot";
@@ -1322,6 +1329,10 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 			n = parse_symbol(cx, s, &name);
 			if (n == 0) {
 				cx->push_error("Expected symbol after type declaration");
+				return 0;
+			}
+			if (is_reserved_name(name)) {
+				cx->push_error("Reserved variable name: " + std::string(name));
 				return 0;
 			}
 			s.remove_prefix(n);
@@ -2703,6 +2714,18 @@ TEST(Calc, RedeclarationAndBlockScope)
 	EXPECT_EQ(cx.what_error(), "Variable already declared: x");
 	EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 9);
 	EXPECT_TRUE(cx.local_scopes.empty());
+}
+
+TEST(Calc, ReservedVariableNames)
+{
+	for (auto name : {"if", "else", "for", "while", "do", "break", "i64", "f64",
+					  "string", "auto", "NaN", "Infinity"}) {
+		Context cx;
+		calc(&cx, std::string("i64 valid = 1, ") + name + ";");
+		EXPECT_EQ(cx.what_error(), std::string("Reserved variable name: ") + name);
+		EXPECT_TRUE(cx.variables.empty());
+	}
+	EXPECT_EQ(calc_i64("i64 if_x = 1, NaN2 = 2, Infinity_ = 3; if_x + NaN2 + Infinity_"), 6);
 }
 
 void debug1()
