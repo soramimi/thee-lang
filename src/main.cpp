@@ -114,7 +114,23 @@ struct Variable {
 
 class Context {
 public:
-	std::unordered_map<std::string, std::shared_ptr<Variable>> variables;
+	using Scope = std::unordered_map<std::string, std::shared_ptr<Variable>>;
+	Scope variables;
+	std::vector<Scope> local_scopes;
+
+	Scope &current_scope()
+	{
+		return local_scopes.empty() ? variables : local_scopes.back();
+	}
+	std::shared_ptr<Variable> find_variable(std::string const &name) const
+	{
+		for (auto scope = local_scopes.rbegin(); scope != local_scopes.rend(); ++scope) {
+			auto it = scope->find(name);
+			if (it != scope->end()) return it->second;
+		}
+		auto it = variables.find(name);
+		return it == variables.end() ? nullptr : it->second;
+	}
 	std::optional<Error> error;
 	int breakable = 0;
 	void push_error(std::string_view msg)
@@ -147,13 +163,8 @@ public:
 	}
 	Variant get_variable(std::string_view name) const
 	{
-		auto it = variables.find(std::string(name));
-		if (it != variables.end()) {
-			if (it->second) {
-				return it->second->value;
-			}
-		}
-		return {};
+		auto variable = find_variable(std::string(name));
+		return variable ? variable->value : Variant{};
 	}
 };
 
@@ -1432,6 +1443,14 @@ static std::optional<Variant> convert_value(Context *cx, VariableType type, Vari
 	return result;
 }
 
+static EvalStatus eval_body(Context *cx, Block const &body)
+{
+	cx->local_scopes.emplace_back();
+	auto result = eval(cx, body);
+	cx->local_scopes.pop_back();
+	return std::get<0>(result);
+}
+
 static EvalStatus eval_loop(Context *cx, Block const &condition, Block const &body, bool run_first, Block const *update = nullptr)
 {
 	while (true) {
@@ -1444,7 +1463,7 @@ static EvalStatus eval_loop(Context *cx, Block const &condition, Block const &bo
 		}
 		run_first = false;
 		++cx->breakable;
-		auto [status, value] = eval(cx, body);
+		auto status = eval_body(cx, body);
 		--cx->breakable;
 		if (status == Break) return Return;
 		if (status == Error) return Error;
@@ -1461,7 +1480,7 @@ EvalStatus eval2(Context *cx, Statement const &st, Variant *left)
 			if (cx->has_error()) return Error;
 			auto const &body = condition ? branch->then_block : branch->else_block;
 			if (body) {
-				auto [status, value] = eval(cx, *body);
+				auto status = eval_body(cx, *body);
 				if (status != Return) return status;
 			}
 			continue;
@@ -1490,11 +1509,15 @@ EvalStatus eval2(Context *cx, Statement const &st, Variant *left)
 		}
 		if (f.op == op_define) {
 			auto const &def = std::get<std::shared_ptr<Define>>(f.operand.value);
+			if (cx->current_scope().count(def->name)) {
+				cx->push_error("Variable already declared: " + def->name);
+				return Error;
+			}
 			Variant v = rvalue(cx, *def->value);
 			if (cx->has_error()) return Error;
 			auto converted = convert_value(cx, def->type, v);
 			if (!converted) return Error;
-			cx->variables[def->name] = std::make_shared<Variable>(Variable{def->type, *converted});
+			cx->current_scope()[def->name] = std::make_shared<Variable>(Variable{def->type, *converted});
 			continue;
 		}
 		Variant right = f.operand;
@@ -1640,9 +1663,9 @@ EvalStatus eval2(Context *cx, Statement const &st, Variant *left)
 			// nop
 		} else if (right.is_symbol()) {
 			if (Symbol *p = std::get_if<Symbol>(&right.value)) {
-				auto it = cx->variables.find(p->name);
-				if (it != cx->variables.end()) {
-					p->lvalue = it->second;
+				auto variable = cx->find_variable(p->name);
+				if (variable) {
+					p->lvalue = variable;
 				} else {
 					cx->push_error("Undefined variable: " + p->name);
 					return Error;
@@ -2653,6 +2676,33 @@ TEST(Calc, AssignmentResultUsesStoredType)
 	ASSERT_TRUE(text.is_string());
 	EXPECT_EQ(text.to_string(), "42");
 	EXPECT_EQ(calc_f64("f64 a; (a = 1) / 2"), 0.5);
+}
+
+TEST(Calc, RedeclarationAndBlockScope)
+{
+	for (auto source : {"i64 x = 7, x = 1 / 0;", "i64 x = 7; string x = \"new\";"}) {
+		Context cx;
+		calc(&cx, source);
+		EXPECT_EQ(cx.what_error(), "Variable already declared: x");
+		EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 7);
+	}
+	Context cx;
+	calc(&cx, R"(
+		i64 x = 9, i = 0, total = 0;
+		for (i = 0; i < 3; i = i + 1) {
+			i64 x = i;
+			total = total + x;
+			if (i == 2) { i64 temp = x; break; }
+		}
+	)");
+	ASSERT_FALSE(cx.has_error()) << cx.what_error();
+	EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 9);
+	EXPECT_EQ(cx.get_variable("total").to_i64(&cx), 3);
+	EXPECT_TRUE(cx.get_variable("temp").is_monostate());
+	calc(&cx, "if (1) { i64 x = 1, x = 2; }");
+	EXPECT_EQ(cx.what_error(), "Variable already declared: x");
+	EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 9);
+	EXPECT_TRUE(cx.local_scopes.empty());
 }
 
 void debug1()
