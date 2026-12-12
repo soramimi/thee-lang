@@ -1005,7 +1005,7 @@ int parse_binary_operator(Context *cx, std::string_view s, Operator *op)
 			return n + 1;
 		}
 		if (*begin == '>') {
-			*op = Operator(op_lt, 2);
+			*op = Operator(op_gt, 2);
 			return n + 1;
 		}
 	}
@@ -2064,6 +2064,17 @@ TEST(Calc, StopOnError)
 	EXPECT_FALSE(cx.has_error());
 	EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 1);
 	EXPECT_EQ(cx.breakable, 0);
+}
+
+TEST(Calc, GreaterThan)
+{
+	EXPECT_EQ(calc_i64("2 > 1"), 1);
+	EXPECT_EQ(calc_i64("1 > 2"), 0);
+	EXPECT_EQ(calc_i64("2 > 2"), 0);
+	EXPECT_EQ(calc_i64("2.0 > 1.0"), 1);
+	EXPECT_EQ(calc_i64("1.0 > 2.0"), 0);
+	EXPECT_EQ(calc_i64("2.0 > 2"), 0);
+	EXPECT_EQ(calc_i64("2 >= 2"), 1);
 }
 
 void debug1()
