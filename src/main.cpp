@@ -1043,7 +1043,7 @@ int parse_binary_operator(Context *cx, std::string_view s, Operator *op_out)
 		int priority;
 		std::string_view op;
 	};
-	OpItem items[]
+	static OpItem items[]
 		= {
 		   {  1, op_assign },
 		   {  2, op_eq     },
@@ -1059,6 +1059,7 @@ int parse_binary_operator(Context *cx, std::string_view s, Operator *op_out)
 		   };
 	static bool initialized = false;
 	if (!initialized) {
+		initialized = true;
 		// must be sorted by length descending to avoid ambiguity
 		std::sort(std::begin(items), std::end(items), [](OpItem const &a, OpItem const &b){
 			if (a.op.size() != b.op.size()) {
