@@ -147,6 +147,8 @@ public:
 	}
 	std::optional<Error> error;
 	int breakable = 0;
+	size_t call_depth = 0;
+	size_t max_call_depth = 64;
 	void push_error(std::string_view msg)
 	{
 		if (has_error()) return;
@@ -1535,6 +1537,23 @@ static EvalStatus eval_body(Context *cx, Block const &body, Variant *ret)
 	return std::get<0>(result);
 }
 
+static EvalStatus call_user_function(Context *cx, Function const &function, Variant *result)
+{
+	if (!function.block) {
+		cx->push_error("Missing function body: " + function.symbol);
+		return Error;
+	}
+	if (cx->call_depth >= cx->max_call_depth) {
+		cx->push_error("Maximum call depth exceeded: " + function.symbol);
+		return Error;
+	}
+
+	++cx->call_depth;
+	auto status = eval_body(cx, *function.block, result);
+	--cx->call_depth;
+	return status;
+}
+
 static EvalStatus eval_loop(Context *cx, Block const &condition, Block const &body, bool run_first, Block const *update = nullptr)
 {
 	while (true) {
@@ -1614,8 +1633,7 @@ EvalStatus eval2(Context *cx, Statement const &st, Variant *left)
 			{
 				auto it = cx->functions.find(func->symbol);
 				if (it != cx->functions.end()) {
-					assert(it->second.block);
-					auto stat = eval_body(cx, *it->second.block, &right);
+					auto stat = call_user_function(cx, it->second, &right);
 					if (stat == Error) return Error;
 				} else {
 					auto it = builtin_function_map.find(func->symbol);
@@ -1787,60 +1805,55 @@ std::tuple<EvalStatus, Variant> eval(Context *cx, Block const &block)
 	return {Return, left};
 }
 
-int parse_type(Context *cx, std::string_view s, std::string_view *type)
+static std::optional<Function> parse_function_definition(Context *cx, std::string_view &s)
 {
-	char const *head = s.data();
+	std::string_view type;
+	int n = parse_symbol(cx, s, &type);
+	if (n == 0 || type != kw_void) {
+		cx->push_error("Expected 'void' after 'func' (only void functions are supported)");
+		return std::nullopt;
+	}
+	s.remove_prefix(n);
 
-	int n;
-	std::string_view token;
-	n = parse_symbol(cx, s, &token);
-	if (n > 0 && token == kw_void) {
-		*type = kw_void;
-		s.remove_prefix(n);
-		return s.data() - head;
-
+	std::string_view name;
+	n = parse_symbol(cx, s, &name);
+	if (n == 0) {
+		cx->push_error("Expected function name");
+		return std::nullopt;
+	}
+	s.remove_prefix(n);
+	if (!accept_next_char(cx, &s, '(')) {
+		cx->push_error("Expected '(' after function name");
+		return std::nullopt;
+	}
+	if (!accept_next_char(cx, &s, ')')) {
+		cx->push_error("Expected ')' after '(' (function parameters are not supported)");
+		return std::nullopt;
 	}
 
-	cx->push_error("Expected type");
-	return 0;	
+	auto body = std::make_shared<Block>();
+	n = parse_block_with_brace(cx, s, body.get());
+	if (n == 0) {
+		cx->push_error("Expected '{' to start function body");
+		return std::nullopt;
+	}
+	s.remove_prefix(n);
+	return Function{name, body};
 }
 
 Variant calc(Context *cx, std::string_view s)
 {
 	int n;
 	Block block;
+	std::vector<Function> definitions;
 	while (1) {
 		std::string_view token;
 		n = parse_symbol(cx, s, &token);
 		if (n > 0 && token == kw_func) {
 			s.remove_prefix(n);
-			std::string_view type;
-			std::string_view funcname;
-			std::shared_ptr<Block> block;
-			n = parse_type(cx, s, &type);
-			if (!cx->has_error() && n > 0) {
-				s.remove_prefix(n);
-				n = parse_symbol(cx, s, &funcname);
-				if (!cx->has_error() && n > 0) {
-					s.remove_prefix(n);
-					if (accept_next_char(cx, &s, '(')) {
-						if (!cx->has_error() && accept_next_char(cx, &s, ')')) {
-							block = std::make_shared<Block>();
-							n = parse_block_with_brace(cx, s, block.get());
-							if (cx->has_error()) return {};
-							if (n == 0) {
-								cx->push_error("Expected '{' to start function body");
-								return {};
-							}
-							s.remove_prefix(n);
-						}
-					}
-				}
-			}
-			if (cx->has_error()) return {};
-			assert(block);
-			std::string fname = (std::string)funcname;
-			cx->functions[fname] = Function{fname, block};
+			auto function = parse_function_definition(cx, s);
+			if (!function) return {};
+			definitions.push_back(std::move(*function));
 		} else {
 			Statement st;
 			n = parse_statement(cx, s, &st);
@@ -1857,6 +1870,10 @@ Variant calc(Context *cx, std::string_view s)
 	if (!s.empty()) {
 		cx->push_error("Unexpected characters at the end of input");
 		return {};
+	}
+	// Publish definitions only after the whole input parses, before any forward call.
+	for (auto &function : definitions) {
+		cx->functions[function.symbol] = std::move(function);
 	}
 	auto [stat, val] = eval(cx, block);
 	return stat == Error ? Variant{} : rvalue(cx, val);
@@ -2882,35 +2899,103 @@ TEST(Calc, DeclarationSyntaxErrors)
 	EXPECT_TRUE(cx.variables.empty());
 }
 
-void debug1()
+TEST(Calc, UserFunctionCalls)
 {
-	{
-		Context cx;
-		calc(&cx, R"--(
-func void myfunc()
-{
-	println("Hello, world");
+	Context cx;
+	testing::internal::CaptureStdout();
+	calc(&cx, R"(func void myfunc() { println("Hello, world"); })");
+	EXPECT_EQ(testing::internal::GetCapturedStdout(), "");
+	ASSERT_FALSE(cx.has_error()) << cx.what_error();
+
+	testing::internal::CaptureStdout();
+	calc(&cx, "myfunc(); myfunc(); myfunc(); empty(); func void empty( /* gap */ ) {}");
+	EXPECT_EQ(testing::internal::GetCapturedStdout(), "Hello, world\nHello, world\nHello, world\n");
+	EXPECT_FALSE(cx.has_error()) << cx.what_error();
+	EXPECT_EQ(cx.call_depth, 0u);
 }
 
-myfunc();
-myfunc();
-myfunc();
-
-)--");
-		if (cx.has_error()) {
-			fprintf(stderr, "Error: %s\n", cx.what_error().c_str());
-		}
+TEST(Calc, InvalidFunctionDefinitions)
+{
+	struct Case {
+		const char *source;
+		const char *diagnostic;
+	};
+	const Case cases[] = {
+		{"func", "Expected 'void'"},
+		{"func i64 f() {}", "only void"},
+		{"func void () {}", "Expected function name"},
+		{"func void f", "Expected '('"},
+		{"func void f f();", "Expected '('"},
+		{"func void f(i64 n) {}", "parameters are not supported"},
+		{"func void f( { }", "Expected ')'"},
+		{"func void f()", "Expected '{'"},
+		{"func void f() {", "Expected '}'"},
+		{"func void f( /*", "unterminated comment"},
+		{"func void f() { /*", "unterminated comment"},
+	};
+	for (auto const &test : cases) {
+		SCOPED_TRACE(test.source);
+		Context cx;
+		calc(&cx, "func void existing() {}");
+		ASSERT_FALSE(cx.has_error());
+		testing::internal::CaptureStdout();
+		calc(&cx, std::string("println(1); func void pending() {} ") + test.source);
+		EXPECT_EQ(testing::internal::GetCapturedStdout(), "");
+		EXPECT_TRUE(cx.has_error());
+		EXPECT_NE(cx.what_error().find(test.diagnostic), std::string::npos) << cx.what_error();
+		EXPECT_EQ(cx.functions.size(), 1u);
+		EXPECT_EQ(cx.functions.count("existing"), 1u);
 	}
+}
+
+TEST(Calc, MissingFunctionBody)
+{
+	Context cx;
+	cx.functions.emplace("f", Function{"f", nullptr});
+	calc(&cx, "f();");
+	EXPECT_EQ(cx.what_error(), "Missing function body: f");
+	EXPECT_EQ(cx.call_depth, 0u);
+}
+
+TEST(Calc, UserFunctionDepthBoundary)
+{
+	Context cx;
+	cx.max_call_depth = 2;
+	calc(&cx, "i64 x = 0; func void a() { b(); } func void b() { x = x + 1; } a(); a(); a();");
+	ASSERT_FALSE(cx.has_error()) << cx.what_error();
+	EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 3);
+	EXPECT_EQ(cx.call_depth, 0u);
+
+	calc(&cx, "func void outer() { a(); } outer(); x = 99;");
+	EXPECT_EQ(cx.what_error(), "Maximum call depth exceeded: b");
+	EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 3);
+	EXPECT_EQ(cx.call_depth, 0u);
+	EXPECT_TRUE(cx.local_scopes.empty());
+}
+
+TEST(Calc, UserFunctionRecursion)
+{
+	for (auto source : {"func void f() { f(); } f();",
+						"func void f() { g(); } func void g() { f(); } f();"}) {
+		Context cx;
+		calc(&cx, source);
+		EXPECT_EQ(cx.what_error(), "Maximum call depth exceeded: f") << source;
+		EXPECT_EQ(cx.call_depth, 0u);
+		EXPECT_TRUE(cx.local_scopes.empty());
+	}
+}
+
+TEST(Calc, UserFunctionDepthAfterError)
+{
+	Context cx;
+	calc(&cx, "func void f() { g(); } func void g() { 1 / 0; } f();");
+	EXPECT_EQ(cx.what_error(), "Division by zero");
+	EXPECT_EQ(cx.call_depth, 0u);
+	EXPECT_TRUE(cx.local_scopes.empty());
 }
 
 int main(int argc, char **argv)
 {
-	if (1) {
-		debug1();
-	}
-	
 	::testing::InitGoogleTest(&argc, argv);
-	int ret = RUN_ALL_TESTS();
-	
-	return ret;
+	return RUN_ALL_TESTS();
 }
