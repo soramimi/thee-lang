@@ -1,5 +1,6 @@
 
 #include <iostream>
+#include <algorithm>
 #include <optional>
 #include <vector>
 #include <functional>
@@ -18,11 +19,20 @@
 #include "joinpath.h"
 #include "checked_operator.h"
 
-struct Error {
-	std::string what_;
+struct SourceLocation {
 	size_t offset = 0;
 	size_t line = 0;
 	size_t column = 0;
+};
+
+struct CallSite {
+	std::string name;
+	SourceLocation location;
+};
+
+struct Error : SourceLocation {
+	std::string what_;
+	std::vector<CallSite> calls;
 	std::string what() const { return what_; }
 };
 
@@ -53,6 +63,7 @@ public:
 
 class CallFunction {
 public:
+	SourceLocation location;
 	std::string symbol;
 	std::vector<Statement> args;
 	bool standalone = false;
@@ -62,6 +73,7 @@ class Block;
 
 class Function {
 public:
+	SourceLocation location;
 	std::string symbol;
 	std::shared_ptr<Block> block;
 	Function() = default;
@@ -147,6 +159,39 @@ public:
 		return it == variables.end() ? nullptr : it->second;
 	}
 	std::optional<Error> error;
+	SourceLocation location;
+	std::vector<CallSite> calls;
+	size_t source_size = 0;
+	std::vector<size_t> line_starts;
+
+	void begin_source(std::string_view source)
+	{
+		source_size = source.size();
+		line_starts = {0};
+		for (size_t i = 0; i < source.size(); ++i) {
+			if (source[i] == '\n') line_starts.push_back(i + 1);
+		}
+		location = {0, 1, 1};
+	}
+	void locate(size_t remaining)
+	{
+		if (line_starts.empty() || remaining > source_size) return;
+		size_t offset = source_size - remaining;
+		auto next = std::upper_bound(line_starts.begin(), line_starts.end(), offset);
+		location = {offset, size_t(next - line_starts.begin()), offset - next[-1] + 1};
+	}
+	std::string diagnostic() const
+	{
+		if (!error) return {};
+		auto position = [](SourceLocation const &loc) {
+			return std::to_string(loc.line) + ":" + std::to_string(loc.column);
+		};
+		std::string message = position(*error) + ": " + error->what();
+		for (auto const &call : error->calls) {
+			message += "\n  " + call.name + " called at " + position(call.location);
+		}
+		return message;
+	}
 	int breakable = 0;
 	bool parsing_function = false;
 	size_t call_depth = 0;
@@ -155,6 +200,8 @@ public:
 	{
 		if (has_error()) return;
 		Error e;
+		static_cast<SourceLocation &>(e) = location;
+		e.calls = calls;
 		e.what_ = msg;
 		error = e;
 	}
@@ -443,12 +490,21 @@ int parse_symbol(Context *cx, char const *begin, char const *end, std::string_vi
 	return 0;
 }
 
+// Parser views are suffixes of the current input. Keep only numeric positions in the AST.
+static int parse_space(Context *cx, std::string_view s)
+{
+	cx->locate(s.size());
+	int n = scan_space(cx, s);
+	cx->locate(s.size() - n);
+	return n;
+}
+
 int parse_symbol(Context *cx, std::string_view s, std::string_view *out)
 {
 	char const *head = s.data();
 	
 	int n;
-	n = scan_space(cx, s);
+	n = parse_space(cx, s);
 	if (cx->has_error()) return 0;
 	s.remove_prefix(n);
 	if (s.empty()) return 0;
@@ -698,12 +754,13 @@ class Statement {
 private:
 public:
 	struct Instruction {
+		SourceLocation location;
 		Operator op;
 		Variant operand;
 		std::variant<std::monostate, std::shared_ptr<ControlFlowIf>, std::shared_ptr<ControlFlowFor>, std::shared_ptr<ControlFlowWhile>, std::shared_ptr<ControlFlowDoWhile>> control_flow;
 		Instruction() = default;
-		Instruction(Operator op, Variant operand)
-			: op(op)
+		Instruction(Operator op, Variant operand, SourceLocation loc)
+			: location(loc), op(op)
 			, operand(operand)
 		{}
 	};
@@ -879,7 +936,7 @@ static int64_t i64_from_bits(uint64_t bits)
 
 bool accept_next_char(Context *cx, std::string_view *s, char c)
 {
-	int n = scan_space(cx, *s);
+	int n = parse_space(cx, *s);
 	if (cx->has_error()) return 0;
 	s->remove_prefix(n);
 
@@ -897,10 +954,11 @@ int parse_factor(Context *cx, std::string_view s, Variant *var)
 		return s.data() - head;
 	};
 	int n;
-	n = scan_space(cx, s);
+	n = parse_space(cx, s);
 	if (cx->has_error()) return 0;
 	s.remove_prefix(n);
 	
+	auto location = cx->location;
 	if (s.empty()) {
 		cx->push_error("Unexpected end of input");
 		return 0;
@@ -911,7 +969,7 @@ int parse_factor(Context *cx, std::string_view s, Variant *var)
 		int n = parse_formula(cx, s, 0, st.get());
 		if (n == 0) return 0;
 		s.remove_prefix(n);
-		n = scan_space(cx, s);
+		n = parse_space(cx, s);
 		if (cx->has_error()) return 0;
 		s.remove_prefix(n);
 		if (s.empty() || s[0] != ')') {
@@ -992,7 +1050,7 @@ int parse_factor(Context *cx, std::string_view s, Variant *var)
 							int n = parse_formula(cx, s, 0, &st);
 							if (n == 0) return 0;
 							s.remove_prefix(n);
-							n = scan_space(cx, s);
+							n = parse_space(cx, s);
 							if (cx->has_error()) return 0;
 							s.remove_prefix(n);
 							func->args.push_back(std::move(st));
@@ -1008,6 +1066,7 @@ int parse_factor(Context *cx, std::string_view s, Variant *var)
 							return 0;
 						}
 					}
+					func->location = location;
 					func->symbol = std::string(symbol);
 					*var = func;
 					return Done();
@@ -1044,7 +1103,7 @@ int parse_factor(Context *cx, std::string_view s, Variant *var)
 		if (n > 0) {
 			s.remove_prefix(n);
 			std::shared_ptr<Statement> st = std::make_shared<Statement>();
-			st->instructions.emplace_back(Operator(op_sub, 1), var2);
+			st->instructions.emplace_back(Operator(op_sub, 1), var2, location);
 			*var = st;
 			return Done();
 		}
@@ -1060,7 +1119,7 @@ int parse_binary_operator(Context *cx, std::string_view s, Operator *op_out)
 {
 	char const *head = s.data();
 	
-	int n = scan_space(cx, s);
+	int n = parse_space(cx, s);
 	if (cx->has_error()) return 0;
 	s.remove_prefix(n);
 	
@@ -1121,6 +1180,10 @@ int parse_binary_operator(Context *cx, std::string_view s, Operator *op_out)
 int parse_formula(Context *cx, std::string_view s, int current_priority, Statement *st)
 {
 	char const *head = s.data();
+	int spaces = parse_space(cx, s);
+	if (cx->has_error()) return 0;
+	s.remove_prefix(spaces);
+	auto location = cx->location;
 	if (current_priority != 0) {
 		Variant var;
 		int n = parse_factor(cx, s, &var);
@@ -1128,12 +1191,13 @@ int parse_formula(Context *cx, std::string_view s, int current_priority, Stateme
 			return 0;
 		}
 		s.remove_prefix(n);
-		st->instructions.emplace_back(Operator(op_add, 3), var);
+		st->instructions.emplace_back(Operator(op_add, 3), var, location);
 	}
 	Operator op(op_add, 1);
 	while (1) {
 		if (current_priority != 0) {
 			int n = parse_binary_operator(cx, s, &op);
+			location = cx->location;
 			if (cx->has_error()) {
 				return 0;
 			}
@@ -1150,12 +1214,12 @@ int parse_formula(Context *cx, std::string_view s, int current_priority, Stateme
 			if (n == 0) return 0;
 			s.remove_prefix(n);
 			current_priority = op.priority();
-			st->instructions.emplace_back(op, Variant(operand));
+			st->instructions.emplace_back(op, Variant(operand), location);
 		}
 	}
 	
 	{
-		int n = scan_space(cx, s);
+		int n = parse_space(cx, s);
 		if (cx->has_error()) return 0;
 		s.remove_prefix(n);
 	}
@@ -1187,11 +1251,12 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 {
 	char const *head = s.data();
 	int n;
-	n = scan_space(cx, s);
+	n = parse_space(cx, s);
 	if (cx->has_error()) return 0;
 	s.remove_prefix(n);
 	if (s.empty()) return 0;
 	
+	auto location = cx->location;
 	std::string_view sym;
 	n = parse_symbol(cx, s, &sym);
 	if (n > 0 && sym == kw_return) {
@@ -1204,7 +1269,7 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 			cx->push_error("Expected ';' after return in void function");
 			return 0;
 		}
-		st->instructions.emplace_back(Operator(kw_return, 0), Variant{});
+		st->instructions.emplace_back(Operator(kw_return, 0), Variant{}, location);
 		return s.data() - head;
 	}
 	if (n > 0 && sym == kw_func) {
@@ -1242,14 +1307,14 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 			cf_if->then_block = bl_then;
 			cf_if->else_block = bl_else;
 			Variant cond_var = st_cond;
-			st->instructions.emplace_back(Operator(kw_if, 0), cond_var);
+			st->instructions.emplace_back(Operator(kw_if, 0), cond_var, location);
 			st->instructions.back().control_flow = cf_if;
 			return s.data() - head;
 		} else { // Only 'if' without 'else'
 			std::shared_ptr<ControlFlowIf> cf_if = std::make_shared<ControlFlowIf>();
 			cf_if->then_block = bl_then;
 			Variant cond_var = st_cond;
-			st->instructions.emplace_back(Operator(kw_if, 0), cond_var);
+			st->instructions.emplace_back(Operator(kw_if, 0), cond_var, location);
 			st->instructions.back().control_flow = cf_if;
 			return s.data() - head;
 		}
@@ -1278,7 +1343,7 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 		std::shared_ptr<ControlFlowWhile> cf_while = std::make_shared<ControlFlowWhile>();
 		cf_while->cond_expr = std::make_shared<Block>(st_cond);
 		cf_while->body_block = block;
-		st->instructions.emplace_back(Operator(kw_while, 0), Variant{});
+		st->instructions.emplace_back(Operator(kw_while, 0), Variant{}, location);
 		st->instructions.back().control_flow = cf_while;
 		return s.data() - head;
 	} else if (n > 0 && sym == kw_do) {
@@ -1314,7 +1379,7 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 			std::shared_ptr<ControlFlowDoWhile> cf_dowhile = std::make_shared<ControlFlowDoWhile>();
 			cf_dowhile->body_block = block;
 			cf_dowhile->cond_expr = std::make_shared<Block>(st_cond);
-			st->instructions.emplace_back(Operator(kw_do, 0), Variant{});
+			st->instructions.emplace_back(Operator(kw_do, 0), Variant{}, location);
 			st->instructions.back().control_flow = cf_dowhile;
 			return s.data() - head;
 		} else {
@@ -1368,13 +1433,13 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 		cf_for->cond_expr = std::make_shared<Block>(st_cond);
 		cf_for->update_expr = std::make_shared<Block>(st_update);
 		cf_for->body_block = block;
-		st->instructions.emplace_back(Operator(kw_for, 0), Variant{});
+		st->instructions.emplace_back(Operator(kw_for, 0), Variant{}, location);
 		st->instructions.back().control_flow = cf_for;
 		return s.data() - head;
 	} else if (n > 0 && sym == kw_break) {
 		s.remove_prefix(n);
 		
-		st->instructions.emplace_back(Operator(kw_break, 0), Variant{});
+		st->instructions.emplace_back(Operator(kw_break, 0), Variant{}, location);
 		
 		(void)accept_next_char(cx, &s, ';');
 		return s.data() - head;
@@ -1421,7 +1486,7 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 			}
 			
 			def->value = std::make_shared<Variant>(std::move(initial));
-			st->instructions.emplace_back(Operator(op_define, 0), def);
+			st->instructions.emplace_back(Operator(op_define, 0), def, location);
 		} while (accept_next_char(cx, &s, ','));
 		if (!accept_next_char(cx, &s, ';')) {
 			cx->push_error("Expected ';' after variable declaration");
@@ -1569,9 +1634,10 @@ class FunctionFrame {
 	std::vector<Context::Scope> caller_scopes;
 	int caller_breakable;
 public:
-	explicit FunctionFrame(Context &context)
+	FunctionFrame(Context &context, CallFunction const &call)
 		: cx(context), caller_breakable(cx.breakable)
 	{
+		cx.calls.push_back({call.symbol, call.location});
 		caller_scopes.swap(cx.local_scopes);
 		cx.breakable = 0;
 		++cx.call_depth;
@@ -1579,6 +1645,7 @@ public:
 	~FunctionFrame()
 	{
 		--cx.call_depth;
+		cx.calls.pop_back();
 		cx.breakable = caller_breakable;
 		caller_scopes.swap(cx.local_scopes);
 	}
@@ -1605,7 +1672,7 @@ static EvalStatus call_user_function(Context *cx, Function const &function, Call
 		return Error;
 	}
 
-	FunctionFrame frame(*cx);
+	FunctionFrame frame(*cx, call);
 	auto status = eval_body(cx, *function.block, result);
 	return status == Return ? Normal : status;
 }
@@ -1632,7 +1699,13 @@ static EvalStatus eval_loop(Context *cx, Block const &condition, Block const &bo
 
 EvalStatus eval2(Context *cx, Statement const &st, Variant *left)
 {
+	struct RestoreLocation {
+		Context *cx;
+		SourceLocation saved;
+		~RestoreLocation() { cx->location = saved; }
+	} restore{cx, cx->location};
 	for (Statement::Instruction const &f : st.instructions) {
+		cx->location = f.location;
 		if (f.op == kw_return) return Return;
 		if (f.op == kw_if) {
 			auto const &branch = std::get<std::shared_ptr<ControlFlowIf>>(f.control_flow);
@@ -1687,6 +1760,7 @@ EvalStatus eval2(Context *cx, Statement const &st, Variant *left)
 			right = val;
 		} else if (std::shared_ptr<CallFunction> const *p = std::get_if<std::shared_ptr<CallFunction>>(&right.value)) {
 			CallFunction *func = p->get();
+			cx->location = func->location;
 			{
 				auto it = cx->functions.find(func->symbol);
 				if (it != cx->functions.end()) {
@@ -1874,6 +1948,7 @@ static std::optional<Function> parse_function_definition(Context *cx, std::strin
 
 	std::string_view name;
 	n = parse_symbol(cx, s, &name);
+	auto location = cx->location;
 	if (n == 0) {
 		cx->push_error("Expected function name");
 		return std::nullopt;
@@ -1897,11 +1972,14 @@ static std::optional<Function> parse_function_definition(Context *cx, std::strin
 		return std::nullopt;
 	}
 	s.remove_prefix(n);
-	return Function{name, body};
+	Function function{name, body};
+	function.location = location;
+	return function;
 }
 
 Variant calc(Context *cx, std::string_view s)
 {
+	cx->begin_source(s);
 	int n;
 	Block block;
 	std::unordered_map<std::string, Function> definitions;
@@ -1912,6 +1990,7 @@ Variant calc(Context *cx, std::string_view s)
 			s.remove_prefix(n);
 			auto function = parse_function_definition(cx, s);
 			if (!function) return {};
+			cx->location = function->location;
 			auto const &name = function->symbol;
 			if (is_reserved_name(name) || builtin_function_map.count(name)) {
 				cx->push_error("Reserved function name: " + name);
@@ -1932,7 +2011,7 @@ Variant calc(Context *cx, std::string_view s)
 		}
 		
 	}
-	n = scan_space(cx, s);
+	n = parse_space(cx, s);
 	if (cx->has_error()) return {};
 	s.remove_prefix(n);
 	if (!s.empty()) {
@@ -1950,7 +2029,7 @@ double calc_f64(std::string_view s)
 	Context cx;
 	Variant var = calc(&cx, s);
 	if (cx.has_error()) {
-		fprintf(stderr, "error: %s\n", cx.what_error().c_str());
+		fprintf(stderr, "error: %s\n", cx.diagnostic().c_str());
 		return std::nan("");
 	}
 	return var.to_f64(&cx);
@@ -1961,12 +2040,12 @@ std::optional<int64_t> calc_i64(std::string_view s)
 	Context cx;
 	Variant var = calc(&cx, s);
 	if (cx.has_error()) {
-		fprintf(stderr, "error: %s\n", cx.what_error().c_str());
+		fprintf(stderr, "error: %s\n", cx.diagnostic().c_str());
 		return std::nullopt;
 	}
 	int64_t value = var.to_i64(&cx);
 	if (cx.has_error()) {
-		fprintf(stderr, "error: %s\n", cx.what_error().c_str());
+		fprintf(stderr, "error: %s\n", cx.diagnostic().c_str());
 		return std::nullopt;
 	}
 	return value;
@@ -1977,7 +2056,7 @@ std::string calc_string(std::string_view s)
 	Context cx;
 	Variant var = calc(&cx, s);
 	if (cx.has_error()) {
-		fprintf(stderr, "error: %s\n", cx.what_error().c_str());
+		fprintf(stderr, "error: %s\n", cx.diagnostic().c_str());
 		return {};
 	}
 	return var.to_string();
@@ -3154,6 +3233,32 @@ TEST(Calc, InvalidReturn)
 		EXPECT_TRUE(cx.has_error()) << source;
 		EXPECT_TRUE(cx.functions.empty());
 	}
+}
+
+TEST(Calc, FunctionDiagnostics)
+{
+	Context cx;
+	calc(&cx, std::string("func void a() {\n  b();\n}\nfunc void b() {\n  1 / 0;\n}"));
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	calc(&cx, "\n  a();");
+	ASSERT_TRUE(cx.has_error());
+	EXPECT_EQ(cx.what_error(), "Division by zero");
+	EXPECT_EQ(cx.error->line, 5u);
+	EXPECT_EQ(cx.error->column, 5u);
+	ASSERT_EQ(cx.error->calls.size(), 2u);
+	EXPECT_EQ(cx.diagnostic(), "5:5: Division by zero\n  a called at 2:3\n  b called at 2:3");
+	EXPECT_TRUE(cx.calls.empty());
+
+	Context syntax;
+	calc(&syntax, "\nfunc void f(  {}");
+	ASSERT_TRUE(syntax.has_error());
+	EXPECT_EQ(syntax.error->line, 2u);
+	EXPECT_EQ(syntax.error->column, 15u);
+	EXPECT_NE(syntax.what_error().find("Expected ')'"), std::string::npos);
+
+	Context arity;
+	calc(&arity, "func void f() {}\n  f(2);");
+	EXPECT_EQ(arity.diagnostic(), "2:3: f() expected 0 arguments, got 1");
 }
 
 int main(int argc, char **argv)
