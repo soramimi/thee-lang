@@ -1191,6 +1191,10 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 	
 	std::string_view sym;
 	n = parse_symbol(cx, s, &sym);
+	if (n > 0 && sym == kw_func) {
+		cx->push_error("Functions can only be defined at top level");
+		return 0;
+	}
 	if (n > 0 && sym == kw_if) {
 		s.remove_prefix(n);
 		if (!accept_next_char(cx, &s, '(')) {
@@ -1845,7 +1849,7 @@ Variant calc(Context *cx, std::string_view s)
 {
 	int n;
 	Block block;
-	std::vector<Function> definitions;
+	std::unordered_map<std::string, Function> definitions;
 	while (1) {
 		std::string_view token;
 		n = parse_symbol(cx, s, &token);
@@ -1853,7 +1857,16 @@ Variant calc(Context *cx, std::string_view s)
 			s.remove_prefix(n);
 			auto function = parse_function_definition(cx, s);
 			if (!function) return {};
-			definitions.push_back(std::move(*function));
+			auto const &name = function->symbol;
+			if (is_reserved_name(name) || builtin_function_map.count(name)) {
+				cx->push_error("Reserved function name: " + name);
+				return {};
+			}
+			if (cx->functions.count(name) || definitions.count(name)) {
+				cx->push_error("Function already defined: " + name);
+				return {};
+			}
+			definitions.emplace(name, std::move(*function));
 		} else {
 			Statement st;
 			n = parse_statement(cx, s, &st);
@@ -1872,9 +1885,7 @@ Variant calc(Context *cx, std::string_view s)
 		return {};
 	}
 	// Publish definitions only after the whole input parses, before any forward call.
-	for (auto &function : definitions) {
-		cx->functions[function.symbol] = std::move(function);
-	}
+	cx->functions.merge(definitions);
 	auto [stat, val] = eval(cx, block);
 	return stat == Error ? Variant{} : rvalue(cx, val);
 }
@@ -2992,6 +3003,22 @@ TEST(Calc, UserFunctionDepthAfterError)
 	EXPECT_EQ(cx.what_error(), "Division by zero");
 	EXPECT_EQ(cx.call_depth, 0u);
 	EXPECT_TRUE(cx.local_scopes.empty());
+}
+
+TEST(Calc, FunctionRegistration)
+{
+	for (auto source : {"func void if() {}", "func void sqrt() {}", "func void old() {}",
+						"func void pending() {}", "func void outer() { func void inner() {} }"}) {
+		Context cx;
+		calc(&cx, "i64 x = 0; func void old() { x = 1; }");
+		ASSERT_FALSE(cx.has_error());
+		auto original = cx.functions.at("old").block;
+		calc(&cx, std::string("x = 9; func void pending() {} ") + source);
+		EXPECT_TRUE(cx.has_error()) << source;
+		EXPECT_EQ(cx.functions.size(), 1u);
+		EXPECT_EQ(cx.functions.at("old").block, original);
+		EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 0);
+	}
 }
 
 int main(int argc, char **argv)
