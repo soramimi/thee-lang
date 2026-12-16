@@ -55,6 +55,7 @@ class CallFunction {
 public:
 	std::string symbol;
 	std::vector<Statement> args;
+	bool standalone = false;
 };
 
 class Block;
@@ -1202,7 +1203,7 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 			return 0;
 		}
 		std::shared_ptr<Statement> st_cond = std::make_shared<Statement>();
-		n = parse_statement(cx, s, st_cond.get());
+		n = parse_formula(cx, s, 0, st_cond.get());
 		if (cx->has_error()) return 0;
 		s.remove_prefix(n);
 		if (!accept_next_char(cx, &s, ')')) {
@@ -1415,6 +1416,13 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 	}
 	
 	n = parse_formula(cx, s, 0, st);
+	if (cx->has_error()) return 0;
+	if (st->instructions.size() == 1 && st->instructions.front().op == op_add) {
+		auto &operand = st->instructions.front().operand;
+		if (auto call = std::get_if<std::shared_ptr<CallFunction>>(&operand.value)) {
+			(*call)->standalone = true;
+		}
+	}
 	s.remove_prefix(n);
 	
 	(void)accept_next_char(cx, &s, ';');
@@ -1541,8 +1549,16 @@ static EvalStatus eval_body(Context *cx, Block const &body, Variant *ret)
 	return std::get<0>(result);
 }
 
-static EvalStatus call_user_function(Context *cx, Function const &function, Variant *result)
+static EvalStatus call_user_function(Context *cx, Function const &function, CallFunction const &call, Variant *result)
 {
+	if (!call.args.empty()) {
+		cx->push_error(function.symbol + "() expected 0 arguments, got " + std::to_string(call.args.size()));
+		return Error;
+	}
+	if (!call.standalone) {
+		cx->push_error("Void function used as a value: " + function.symbol);
+		return Error;
+	}
 	if (!function.block) {
 		cx->push_error("Missing function body: " + function.symbol);
 		return Error;
@@ -1637,7 +1653,7 @@ EvalStatus eval2(Context *cx, Statement const &st, Variant *left)
 			{
 				auto it = cx->functions.find(func->symbol);
 				if (it != cx->functions.end()) {
-					auto stat = call_user_function(cx, it->second, &right);
+					auto stat = call_user_function(cx, it->second, *func, &right);
 					if (stat == Error) return Error;
 				} else {
 					auto it = builtin_function_map.find(func->symbol);
@@ -3018,6 +3034,24 @@ TEST(Calc, FunctionRegistration)
 		EXPECT_EQ(cx.functions.size(), 1u);
 		EXPECT_EQ(cx.functions.at("old").block, original);
 		EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 0);
+	}
+}
+
+TEST(Calc, InvalidVoidCalls)
+{
+	for (auto input : {"f(x = 7);", "x = f();", "i64 y = f();", "f() + 1;", "1 + f();",
+					   "-f();", "if (f()) {}", "while (f()) {}", "println(f());"}) {
+		SCOPED_TRACE(input);
+		Context cx;
+		calc(&cx, "i64 x = 0; func void f() { println(1); x = 99; }");
+		ASSERT_FALSE(cx.has_error());
+		testing::internal::CaptureStdout();
+		calc(&cx, input);
+		EXPECT_EQ(testing::internal::GetCapturedStdout(), "");
+		EXPECT_EQ(cx.what_error(), std::string_view(input) == "f(x = 7);" ?
+				  "f() expected 0 arguments, got 1" : "Void function used as a value: f");
+		EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 0);
+		EXPECT_EQ(cx.variables.count("y"), 0u);
 	}
 }
 
