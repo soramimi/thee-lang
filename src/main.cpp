@@ -1,6 +1,7 @@
 
 #include <iostream>
 #include <algorithm>
+#include <unordered_set>
 #include <optional>
 #include <vector>
 #include <functional>
@@ -71,8 +72,14 @@ public:
 
 class Block;
 
+struct Parameter {
+	VariableType type;
+	std::string name;
+};
+
 class Function {
 public:
+	std::vector<Parameter> parameters;
 	SourceLocation location;
 	std::string symbol;
 	std::shared_ptr<Block> block;
@@ -1655,8 +1662,9 @@ public:
 
 static EvalStatus call_user_function(Context *cx, Function const &function, CallFunction const &call, Variant *result)
 {
-	if (!call.args.empty()) {
-		cx->push_error(function.symbol + "() expected 0 arguments, got " + std::to_string(call.args.size()));
+	if (call.args.size() != function.parameters.size()) {
+		cx->push_error(function.symbol + "() expected " + std::to_string(function.parameters.size()) +
+					   " arguments, got " + std::to_string(call.args.size()));
 		return Error;
 	}
 	if (!call.standalone) {
@@ -1672,8 +1680,20 @@ static EvalStatus call_user_function(Context *cx, Function const &function, Call
 		return Error;
 	}
 
+	Context::Scope parameters;
+	for (size_t i = 0; i < call.args.size(); ++i) {
+		auto const &param = function.parameters[i];
+		auto value = eval_argument(cx, call.args[i]);
+		if (cx->has_error()) return Error;
+		auto converted = convert_value(cx, param.type, value);
+		if (!converted) return Error;
+		parameters.emplace(param.name, std::make_shared<Variable>(Variable{param.type, *converted}));
+	}
+
 	FunctionFrame frame(*cx, call);
-	auto status = eval_body(cx, *function.block, result);
+	cx->local_scopes.push_back(std::move(parameters));
+	*result = {};
+	auto status = std::get<0>(eval(cx, *function.block));
 	return status == Return ? Normal : status;
 }
 
@@ -1936,6 +1956,47 @@ std::tuple<EvalStatus, Variant> eval(Context *cx, Block const &block)
 	return {Normal, left};
 }
 
+static std::optional<VariableType> function_value_type(std::string_view type)
+{
+	if (type == kw_i64) return VariableType::I64;
+	if (type == kw_f64) return VariableType::F64;
+	if (type == kw_string) return VariableType::String;
+	return std::nullopt;
+}
+
+static bool parse_parameters(Context *cx, std::string_view &s, std::vector<Parameter> &parameters)
+{
+	if (accept_next_char(cx, &s, ')')) return true;
+	std::unordered_set<std::string> names;
+	do {
+		std::string_view token;
+		int n = parse_symbol(cx, s, &token);
+		auto type = function_value_type(token);
+		if (!type) {
+			cx->push_error(parameters.empty() ? "Expected ')' or parameter type" : "Expected parameter type");
+			return false;
+		}
+		s.remove_prefix(n);
+		std::string_view name;
+		n = parse_symbol(cx, s, &name);
+		if (n == 0) {
+			cx->push_error("Expected parameter name");
+			return false;
+		}
+		if (is_reserved_name(name) || !names.emplace(name).second) {
+			cx->push_error("Reserved or duplicate parameter name: " + std::string(name));
+			return false;
+		}
+		parameters.push_back({*type, std::string(name)});
+		s.remove_prefix(n);
+	} while (accept_next_char(cx, &s, ','));
+	if (!accept_next_char(cx, &s, ')')) {
+		cx->push_error("Expected ')' after parameters");
+		return false;
+	}
+	return true;
+}
+
 static std::optional<Function> parse_function_definition(Context *cx, std::string_view &s)
 {
 	std::string_view type;
@@ -1958,12 +2019,9 @@ static std::optional<Function> parse_function_definition(Context *cx, std::strin
 		cx->push_error("Expected '(' after function name");
 		return std::nullopt;
 	}
-	if (!accept_next_char(cx, &s, ')')) {
-		cx->push_error("Expected ')' after '(' (function parameters are not supported)");
-		return std::nullopt;
-	}
-
 	auto body = std::make_shared<Block>();
+	Function function{name, body};
+	if (!parse_parameters(cx, s, function.parameters)) return std::nullopt;
 	cx->parsing_function = true;
 	n = parse_block_with_brace(cx, s, body.get());
 	cx->parsing_function = false;
@@ -1972,7 +2030,6 @@ static std::optional<Function> parse_function_definition(Context *cx, std::strin
 		return std::nullopt;
 	}
 	s.remove_prefix(n);
-	Function function{name, body};
 	function.location = location;
 	return function;
 }
@@ -3071,7 +3128,7 @@ TEST(Calc, InvalidFunctionDefinitions)
 		{"func void () {}", "Expected function name"},
 		{"func void f", "Expected '('"},
 		{"func void f f();", "Expected '('"},
-		{"func void f(i64 n) {}", "parameters are not supported"},
+		{"func void f(i64) {}", "Expected parameter name"},
 		{"func void f( { }", "Expected ')'"},
 		{"func void f()", "Expected '{'"},
 		{"func void f() {", "Expected '}'"},
@@ -3259,6 +3316,46 @@ TEST(Calc, FunctionDiagnostics)
 	Context arity;
 	calc(&arity, "func void f() {}\n  f(2);");
 	EXPECT_EQ(arity.diagnostic(), "2:3: f() expected 0 arguments, got 1");
+}
+
+TEST(Calc, TypedParameters)
+{
+	Context cx;
+	testing::internal::CaptureStdout();
+	calc(&cx, R"(
+		func void show(i64 n, string label) { println(label, n); n = 99; }
+		func void pair(i64 a, f64 b) { show(a, "first"); println(b); }
+		i64 x = 0;
+		if (1) {
+			i64 x = 2;
+			pair(x = x + 1, x = x + 1);
+			show(x, 42);
+		}
+	)");
+	EXPECT_EQ(testing::internal::GetCapturedStdout(), "first 3\n4.000000\n42 4\n");
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 0);
+	EXPECT_TRUE(cx.local_scopes.empty());
+}
+
+TEST(Calc, InvalidParameters)
+{
+	for (auto list : {"i64 x, f64 x", "string if", "void x", "auto n", "i64 n,", "i64 a f64 b"}) {
+		Context cx;
+		calc(&cx, std::string("func void f(") + list + ") {}");
+		EXPECT_TRUE(cx.has_error()) << list;
+		EXPECT_TRUE(cx.functions.empty());
+	}
+	for (auto input : {"f(x = 9);", "f(x = 9, 2, 3);", R"(f("bad", x = 9);)", "f(1 / 0, x = 9);"}) {
+		Context cx;
+		calc(&cx, "i64 x = 0; func void f(i64 a, i64 b) { x = 99; }");
+		ASSERT_FALSE(cx.has_error());
+		calc(&cx, input);
+		EXPECT_TRUE(cx.has_error()) << input;
+		EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 0);
+		EXPECT_EQ(cx.call_depth, 0u);
+		EXPECT_TRUE(cx.local_scopes.empty());
+	}
 }
 
 int main(int argc, char **argv)
