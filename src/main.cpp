@@ -1,6 +1,7 @@
 
 #include <iostream>
 #include <algorithm>
+#include <iterator>
 #include <unordered_set>
 #include <optional>
 #include <vector>
@@ -664,9 +665,12 @@ static constexpr std::string_view kw_void = "void";
 
 static bool is_reserved_name(std::string_view name)
 {
-	return name == kw_if || name == kw_else || name == kw_for || name == kw_while ||
-		   name == kw_do || name == kw_break || name == kw_return || name == kw_func || name == kw_f64 || name == kw_i64 ||
-		   name == kw_string || name == kw_auto || name == kw_void || name == "NaN" || name == "Infinity";
+	static constexpr std::string_view names[] = {
+		kw_if, kw_else, kw_for, kw_while, kw_do, kw_break, kw_return, kw_func,
+		kw_f64, kw_i64, kw_string, kw_auto, kw_void,
+		"NaN", "Infinity",
+	};
+	return std::find(std::begin(names), std::end(names), name) != std::end(names);
 }
 
 static constexpr std::string_view fn_sqrt = "sqrt";
@@ -3110,8 +3114,8 @@ TEST(Calc, RedeclarationAndBlockScope)
 
 TEST(Calc, ReservedVariableNames)
 {
-	for (auto name : {"if", "else", "for", "while", "do", "break", "i64", "f64",
-					  "string", "auto", "NaN", "Infinity"}) {
+	for (auto name : {"if", "else", "for", "while", "do", "break", "return", "func",
+					  "i64", "f64", "string", "auto", "void", "NaN", "Infinity"}) {
 		Context cx;
 		calc(&cx, std::string("i64 valid = 1, ") + name + ";");
 		EXPECT_EQ(cx.what_error(), std::string("Reserved variable name: ") + name);
