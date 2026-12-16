@@ -51,10 +51,24 @@ public:
 	}
 };
 
-class Function {
+class CallFunction {
 public:
 	std::string symbol;
 	std::vector<Statement> args;
+};
+
+class Block;
+
+class Function {
+public:
+	std::string symbol;
+	std::shared_ptr<Block> block;
+	Function() = default;
+	Function(std::string_view s, std::shared_ptr<Block> b)
+		: symbol(s)
+		, block(b)
+	{
+	}
 };
 
 class Define {
@@ -71,7 +85,7 @@ public:
 
 class Variant {
 public:
-	std::variant<std::monostate, double, int64_t, std::string, Symbol, std::shared_ptr<Define>, std::shared_ptr<Statement>, std::shared_ptr<Function>> value;
+	std::variant<std::monostate, double, int64_t, std::string, Symbol, std::shared_ptr<Define>, std::shared_ptr<Statement>, std::shared_ptr<CallFunction>> value;
 	Variant()
 	{
 	}
@@ -80,7 +94,7 @@ public:
 	Variant(std::string s) : value(std::string(s)) {}
 	Variant(Symbol const &s) : value(s) {}
 	Variant(std::shared_ptr<Statement> st) : value(st) {}
-	Variant(std::shared_ptr<Function> func) : value(func) {}
+	Variant(std::shared_ptr<CallFunction> func) : value(func) {}
 	Variant(std::shared_ptr<Define> def) : value(def) {}
 	bool is_monostate() const
 	{
@@ -167,6 +181,8 @@ public:
 		auto variable = find_variable(std::string(name));
 		return variable ? variable->value : Variant{};
 	}
+
+	std::unordered_map<std::string, Function> functions;
 };
 
 std::string Variant::to_string() const
@@ -568,17 +584,21 @@ static constexpr std::string_view kw_for = "for";
 static constexpr std::string_view kw_while = "while";
 static constexpr std::string_view kw_do = "do";
 static constexpr std::string_view kw_break = "break";
+static constexpr std::string_view kw_return = "return";
+
+static constexpr std::string_view kw_func = "func";
 
 static constexpr std::string_view kw_f64 = "f64";
 static constexpr std::string_view kw_i64 = "i64";
 static constexpr std::string_view kw_string = "string";
 static constexpr std::string_view kw_auto = "auto";
+static constexpr std::string_view kw_void = "void";
 
 static bool is_reserved_name(std::string_view name)
 {
 	return name == kw_if || name == kw_else || name == kw_for || name == kw_while ||
-		   name == kw_do || name == kw_break || name == kw_f64 || name == kw_i64 ||
-		   name == kw_string || name == kw_auto || name == "NaN" || name == "Infinity";
+		   name == kw_do || name == kw_break || name == kw_return || name == kw_func || name == kw_f64 || name == kw_i64 ||
+		   name == kw_string || name == kw_auto || name == kw_void || name == "NaN" || name == "Infinity";
 }
 
 static constexpr std::string_view fn_sqrt = "sqrt";
@@ -642,7 +662,6 @@ template<> struct hash<Operator> {
 };
 }
 
-class Block;
 
 class ControlFlowIf {
 public:
@@ -831,7 +850,7 @@ Variant lib_std_sprintf(Context *cx, std::vector<Statement> const &args)
 
 typedef Variant (*function_t)(Context *cx, std::vector<Statement> const &args);
 
-std::unordered_map<std::string_view, function_t> const function_map = {
+std::unordered_map<std::string_view, function_t> const builtin_function_map = {
 { fn_sqrt, lib_math_sqrt },
 { fn_hypot, lib_math_hypot },
 { fn_print, lib_std_print },
@@ -851,6 +870,19 @@ static int64_t i64_from_bits(uint64_t bits)
 		return static_cast<int64_t>(bits);
 	}
 	return -1 - static_cast<int64_t>(~bits);
+}
+
+bool accept_next_char(Context *cx, std::string_view *s, char c)
+{
+	int n = scan_space(cx, *s);
+	if (cx->has_error()) return 0;
+	s->remove_prefix(n);
+
+	if (!s->empty() && (*s)[0] == c) {
+		s->remove_prefix(1);
+		return true;
+	}
+	return false;
 }
 
 int parse_factor(Context *cx, std::string_view s, Variant *var)
@@ -946,28 +978,31 @@ int parse_factor(Context *cx, std::string_view s, Variant *var)
 			if (!s.empty()) {
 				if (s[0] == '(') {
 					s.remove_prefix(1);
-					std::shared_ptr<Function> func = std::make_shared<Function>();
-					while (1) {
-						Statement st;
-						int n = parse_formula(cx, s, 0, &st);
-						if (n == 0) return 0;
-						s.remove_prefix(n);
-						n = scan_space(cx, s);
-						if (cx->has_error()) return 0;
-						s.remove_prefix(n);
-						func->args.push_back(std::move(st));
-						if (!s.empty() && s[0] == ',') {
-							s.remove_prefix(1);
-							continue;
-						} else {
-							break;
+					std::shared_ptr<CallFunction> func = std::make_shared<CallFunction>();
+					if (accept_next_char(cx, &s, ')')) {
+						// pass: no arguments
+					} else {
+						while (1) {
+							Statement st;
+							int n = parse_formula(cx, s, 0, &st);
+							if (n == 0) return 0;
+							s.remove_prefix(n);
+							n = scan_space(cx, s);
+							if (cx->has_error()) return 0;
+							s.remove_prefix(n);
+							func->args.push_back(std::move(st));
+							if (!s.empty() && s[0] == ',') {
+								s.remove_prefix(1);
+								continue;
+							} else {
+								break;
+							}
+						}
+						if (!accept_next_char(cx, &s, ')')) {
+							cx->push_error("Expected closing parenthesis");
+							return 0;
 						}
 					}
-					if (s.empty() || s[0] != ')') {
-						cx->push_error("Expected closing parenthesis");
-						return 0;
-					}
-					s.remove_prefix(1);
 					func->symbol = std::string(symbol);
 					*var = func;
 					return Done();
@@ -1139,19 +1174,6 @@ int parse_formula(Context *cx, std::string_view s, int current_priority, Stateme
 	}
 	
 	return s.data() - head;
-}
-
-bool accept_next_char(Context *cx, std::string_view *s, char c)
-{
-	int n = scan_space(cx, *s);
-	if (cx->has_error()) return 0;
-	s->remove_prefix(n);
-
-	if (!s->empty() && (*s)[0] == c) {
-		s->remove_prefix(1);
-		return true;
-	}
-	return false;
 }
 
 std::shared_ptr<Block> require_block(Context *cx, std::string_view *s);
@@ -1394,34 +1416,49 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 	return s.data() - head;	
 }
 
-int parse_block(Context *cx, std::string_view s, Block *block)
+int parse_block_with_brace(Context *cx, std::string_view s, Block *block)
 {
 	*block = {};
 	char const *head = s.data();
 	
-	if (accept_next_char(cx, &s, '{')) {
-		while (!accept_next_char(cx, &s, '}')) {
-			Statement st;
-			int n = parse_statement(cx, s, &st);
-			if (cx->has_error()) return 0;
-			if (n == 0) {
-				cx->push_error("Expected '}' to close block");
-				return 0;
-			}
-			s.remove_prefix(n);
-			block->statements.push_back(std::move(st));
-		}
-	} else {
+	if (!accept_next_char(cx, &s, '{')) return 0;
+	
+	
+	while (!accept_next_char(cx, &s, '}')) {
 		Statement st;
 		int n = parse_statement(cx, s, &st);
 		if (cx->has_error()) return 0;
 		if (n == 0) {
-			cx->push_error("Expected statement or block");
+			cx->push_error("Expected '}' to close block");
 			return 0;
 		}
 		s.remove_prefix(n);
 		block->statements.push_back(std::move(st));
 	}
+	
+	return s.data() - head;
+}
+
+
+int parse_block(Context *cx, std::string_view s, Block *block)
+{
+	*block = {};
+	char const *head = s.data();
+	
+	int n = parse_block_with_brace(cx, s, block);
+	if (cx->has_error()) return 0;
+	if (n > 0) return n;
+	
+	Statement st;
+	n = parse_statement(cx, s, &st);
+	if (cx->has_error()) return 0;
+	if (n == 0) {
+		cx->push_error("Expected statement or block");
+		return 0;
+	}
+	s.remove_prefix(n);
+	block->statements.push_back(std::move(st));
+	
 	return s.data() - head;
 }
 
@@ -1487,8 +1524,11 @@ static std::optional<Variant> convert_value(Context *cx, VariableType type, Vari
 	return result;
 }
 
-static EvalStatus eval_body(Context *cx, Block const &body)
+static EvalStatus eval_body(Context *cx, Block const &body, Variant *ret)
 {
+	if (ret) {
+		*ret = {};
+	}
 	cx->local_scopes.emplace_back();
 	auto result = eval(cx, body);
 	cx->local_scopes.pop_back();
@@ -1507,7 +1547,7 @@ static EvalStatus eval_loop(Context *cx, Block const &condition, Block const &bo
 		}
 		run_first = false;
 		++cx->breakable;
-		auto status = eval_body(cx, body);
+		auto status = eval_body(cx, body, nullptr);
 		--cx->breakable;
 		if (status == Break) return Return;
 		if (status == Error) return Error;
@@ -1524,7 +1564,7 @@ EvalStatus eval2(Context *cx, Statement const &st, Variant *left)
 			if (cx->has_error()) return Error;
 			auto const &body = condition ? branch->then_block : branch->else_block;
 			if (body) {
-				auto status = eval_body(cx, *body);
+				auto status = eval_body(cx, *body, nullptr);
 				if (status != Return) return status;
 			}
 			continue;
@@ -1569,14 +1609,23 @@ EvalStatus eval2(Context *cx, Statement const &st, Variant *left)
 			auto [stat, val] = eval(cx, *p->get());
 			if (stat == Error) return Error;
 			right = val;
-		} else if (std::shared_ptr<Function> const *p = std::get_if<std::shared_ptr<Function>>(&right.value)) {
-			Function *func = p->get();
-			auto it = function_map.find(func->symbol);
-			if (it != function_map.end()) {
-				right = it->second(cx, func->args);
-			} else {
-				cx->push_error("Unknown function: " + func->symbol);
-				return Error;
+		} else if (std::shared_ptr<CallFunction> const *p = std::get_if<std::shared_ptr<CallFunction>>(&right.value)) {
+			CallFunction *func = p->get();
+			{
+				auto it = cx->functions.find(func->symbol);
+				if (it != cx->functions.end()) {
+					assert(it->second.block);
+					auto stat = eval_body(cx, *it->second.block, &right);
+					if (stat == Error) return Error;
+				} else {
+					auto it = builtin_function_map.find(func->symbol);
+					if (it != builtin_function_map.end()) {
+						right = it->second(cx, func->args);
+					} else {
+						cx->push_error("Unknown function: " + func->symbol);
+						return Error;
+					}
+				}
 			}
 		}
 		if (cx->has_error()) {
@@ -1738,17 +1787,69 @@ std::tuple<EvalStatus, Variant> eval(Context *cx, Block const &block)
 	return {Return, left};
 }
 
+int parse_type(Context *cx, std::string_view s, std::string_view *type)
+{
+	char const *head = s.data();
+
+	int n;
+	std::string_view token;
+	n = parse_symbol(cx, s, &token);
+	if (n > 0 && token == kw_void) {
+		*type = kw_void;
+		s.remove_prefix(n);
+		return s.data() - head;
+
+	}
+
+	cx->push_error("Expected type");
+	return 0;	
+}
+
 Variant calc(Context *cx, std::string_view s)
 {
 	int n;
 	Block block;
 	while (1) {
-		Statement st;
-		n = parse_statement(cx, s, &st);
-		if (cx->has_error()) break;
-		if (n == 0) break;
-		s.remove_prefix(n);
-		block.statements.push_back(std::move(st));
+		std::string_view token;
+		n = parse_symbol(cx, s, &token);
+		if (n > 0 && token == kw_func) {
+			s.remove_prefix(n);
+			std::string_view type;
+			std::string_view funcname;
+			std::shared_ptr<Block> block;
+			n = parse_type(cx, s, &type);
+			if (!cx->has_error() && n > 0) {
+				s.remove_prefix(n);
+				n = parse_symbol(cx, s, &funcname);
+				if (!cx->has_error() && n > 0) {
+					s.remove_prefix(n);
+					if (accept_next_char(cx, &s, '(')) {
+						if (!cx->has_error() && accept_next_char(cx, &s, ')')) {
+							block = std::make_shared<Block>();
+							n = parse_block_with_brace(cx, s, block.get());
+							if (cx->has_error()) return {};
+							if (n == 0) {
+								cx->push_error("Expected '{' to start function body");
+								return {};
+							}
+							s.remove_prefix(n);
+						}
+					}
+				}
+			}
+			if (cx->has_error()) return {};
+			assert(block);
+			std::string fname = (std::string)funcname;
+			cx->functions[fname] = Function{fname, block};
+		} else {
+			Statement st;
+			n = parse_statement(cx, s, &st);
+			if (cx->has_error()) break;
+			if (n == 0) break;
+			s.remove_prefix(n);
+			block.statements.push_back(std::move(st));
+		}
+		
 	}
 	n = scan_space(cx, s);
 	if (cx->has_error()) return {};
@@ -2783,6 +2884,23 @@ TEST(Calc, DeclarationSyntaxErrors)
 
 void debug1()
 {
+	{
+		Context cx;
+		calc(&cx, R"--(
+func void myfunc()
+{
+	println("Hello, world");
+}
+
+myfunc();
+myfunc();
+myfunc();
+
+)--");
+		if (cx.has_error()) {
+			fprintf(stderr, "Error: %s\n", cx.what_error().c_str());
+		}
+	}
 }
 
 int main(int argc, char **argv)
