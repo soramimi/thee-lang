@@ -1549,6 +1549,28 @@ static EvalStatus eval_body(Context *cx, Block const &body, Variant *ret)
 	return std::get<0>(result);
 }
 
+class FunctionFrame {
+	Context &cx;
+	std::vector<Context::Scope> caller_scopes;
+	int caller_breakable;
+public:
+	explicit FunctionFrame(Context &context)
+		: cx(context), caller_breakable(cx.breakable)
+	{
+		caller_scopes.swap(cx.local_scopes);
+		cx.breakable = 0;
+		++cx.call_depth;
+	}
+	~FunctionFrame()
+	{
+		--cx.call_depth;
+		cx.breakable = caller_breakable;
+		caller_scopes.swap(cx.local_scopes);
+	}
+	FunctionFrame(FunctionFrame const &) = delete;
+	FunctionFrame &operator=(FunctionFrame const &) = delete;
+};
+
 static EvalStatus call_user_function(Context *cx, Function const &function, CallFunction const &call, Variant *result)
 {
 	if (!call.args.empty()) {
@@ -1568,10 +1590,8 @@ static EvalStatus call_user_function(Context *cx, Function const &function, Call
 		return Error;
 	}
 
-	++cx->call_depth;
-	auto status = eval_body(cx, *function.block, result);
-	--cx->call_depth;
-	return status;
+	FunctionFrame frame(*cx);
+	return eval_body(cx, *function.block, result);
 }
 
 static EvalStatus eval_loop(Context *cx, Block const &condition, Block const &body, bool run_first, Block const *update = nullptr)
@@ -3053,6 +3073,36 @@ TEST(Calc, InvalidVoidCalls)
 		EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 0);
 		EXPECT_EQ(cx.variables.count("y"), 0u);
 	}
+}
+
+TEST(Calc, FunctionScope)
+{
+	Context cx;
+	calc(&cx, R"(
+		i64 x = 1, seen = 0;
+		func void set() { i64 temp = 7; x = temp; }
+		func void caller() { i64 x = 2; set(); seen = x; }
+		if (1) { i64 x = 3; caller(); caller(); }
+	)");
+	ASSERT_FALSE(cx.has_error()) << cx.what_error();
+	EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 7);
+	EXPECT_EQ(cx.get_variable("seen").to_i64(&cx), 2);
+	EXPECT_TRUE(cx.local_scopes.empty());
+	calc(&cx, "func void read() { x = hidden; } if (1) { i64 hidden = 4; read(); }");
+	EXPECT_EQ(cx.what_error(), "Undefined variable: hidden");
+	EXPECT_TRUE(cx.local_scopes.empty());
+}
+
+TEST(Calc, FunctionBreakBoundary)
+{
+	Context cx;
+	calc(&cx, "func void ok() { while (1) break; } while (1) { ok(); break; }");
+	ASSERT_FALSE(cx.has_error());
+	calc(&cx, "func void bad() { break; } while (1) { bad(); break; }");
+	EXPECT_EQ(cx.what_error(), "Break statement not within a loop");
+	EXPECT_EQ(cx.breakable, 0);
+	EXPECT_EQ(cx.call_depth, 0u);
+	EXPECT_TRUE(cx.local_scopes.empty());
 }
 
 int main(int argc, char **argv)
