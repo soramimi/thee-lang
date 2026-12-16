@@ -148,6 +148,7 @@ public:
 	}
 	std::optional<Error> error;
 	int breakable = 0;
+	bool parsing_function = false;
 	size_t call_depth = 0;
 	size_t max_call_depth = 64;
 	void push_error(std::string_view msg)
@@ -720,6 +721,7 @@ public:
 };
 
 enum EvalStatus {
+	Normal,
 	Return,
 	Break,
 	Error,
@@ -1192,6 +1194,19 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 	
 	std::string_view sym;
 	n = parse_symbol(cx, s, &sym);
+	if (n > 0 && sym == kw_return) {
+		if (!cx->parsing_function) {
+			cx->push_error("Return outside function");
+			return 0;
+		}
+		s.remove_prefix(n);
+		if (!accept_next_char(cx, &s, ';')) {
+			cx->push_error("Expected ';' after return in void function");
+			return 0;
+		}
+		st->instructions.emplace_back(Operator(kw_return, 0), Variant{});
+		return s.data() - head;
+	}
 	if (n > 0 && sym == kw_func) {
 		cx->push_error("Functions can only be defined at top level");
 		return 0;
@@ -1591,7 +1606,8 @@ static EvalStatus call_user_function(Context *cx, Function const &function, Call
 	}
 
 	FunctionFrame frame(*cx);
-	return eval_body(cx, *function.block, result);
+	auto status = eval_body(cx, *function.block, result);
+	return status == Return ? Normal : status;
 }
 
 static EvalStatus eval_loop(Context *cx, Block const &condition, Block const &body, bool run_first, Block const *update = nullptr)
@@ -1602,14 +1618,14 @@ static EvalStatus eval_loop(Context *cx, Block const &condition, Block const &bo
 			if (status == Error) return Error;
 			bool proceed = boolean_cast(cx, value);
 			if (cx->has_error()) return Error;
-			if (!proceed) return Return;
+			if (!proceed) return Normal;
 		}
 		run_first = false;
 		++cx->breakable;
 		auto status = eval_body(cx, body, nullptr);
 		--cx->breakable;
-		if (status == Break) return Return;
-		if (status == Error) return Error;
+		if (status == Break) return Normal;
+		if (status != Normal) return status;
 		if (update && std::get<0>(eval(cx, *update)) == Error) return Error;
 	}
 }
@@ -1617,6 +1633,7 @@ static EvalStatus eval_loop(Context *cx, Block const &condition, Block const &bo
 EvalStatus eval2(Context *cx, Statement const &st, Variant *left)
 {
 	for (Statement::Instruction const &f : st.instructions) {
+		if (f.op == kw_return) return Return;
 		if (f.op == kw_if) {
 			auto const &branch = std::get<std::shared_ptr<ControlFlowIf>>(f.control_flow);
 			bool condition = boolean_cast(cx, f.operand);
@@ -1624,7 +1641,7 @@ EvalStatus eval2(Context *cx, Statement const &st, Variant *left)
 			auto const &body = condition ? branch->then_block : branch->else_block;
 			if (body) {
 				auto status = eval_body(cx, *body, nullptr);
-				if (status != Return) return status;
+				if (status != Normal) return status;
 			}
 			continue;
 		}
@@ -1828,7 +1845,7 @@ EvalStatus eval2(Context *cx, Statement const &st, Variant *left)
 			return Error;
 		}
 	}
-	return Return;
+	return Normal;
 }
 
 std::tuple<EvalStatus, Variant> eval(Context *cx, Block const &block)
@@ -1838,11 +1855,11 @@ std::tuple<EvalStatus, Variant> eval(Context *cx, Block const &block)
 		left = {};
 		auto status = eval2(cx, st, &left);
 		if (cx->has_error()) return {Error, {}};
-		if (status != Return) {
+		if (status != Normal) {
 			return {status, {}};
 		}
 	}
-	return {Return, left};
+	return {Normal, left};
 }
 
 static std::optional<Function> parse_function_definition(Context *cx, std::string_view &s)
@@ -1872,7 +1889,9 @@ static std::optional<Function> parse_function_definition(Context *cx, std::strin
 	}
 
 	auto body = std::make_shared<Block>();
+	cx->parsing_function = true;
 	n = parse_block_with_brace(cx, s, body.get());
+	cx->parsing_function = false;
 	if (n == 0) {
 		cx->push_error("Expected '{' to start function body");
 		return std::nullopt;
@@ -3103,6 +3122,38 @@ TEST(Calc, FunctionBreakBoundary)
 	EXPECT_EQ(cx.breakable, 0);
 	EXPECT_EQ(cx.call_depth, 0u);
 	EXPECT_TRUE(cx.local_scopes.empty());
+}
+
+TEST(Calc, ReturnFromNestedLoop)
+{
+	Context cx;
+	calc(&cx, R"(
+		i64 x = 0;
+		func void stop() {
+			for (x = 1; x < 3; x = 1 / 0) {
+				do { if (x == 1) return; } while (1 / 0);
+			}
+			x = 99;
+		}
+		func void caller() { stop(); x = x + 1; }
+		while (1) { caller(); break; }
+	)");
+	ASSERT_FALSE(cx.has_error()) << cx.what_error();
+	EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 2);
+	EXPECT_EQ(cx.breakable, 0);
+	EXPECT_EQ(cx.call_depth, 0u);
+	EXPECT_TRUE(cx.local_scopes.empty());
+}
+
+TEST(Calc, InvalidReturn)
+{
+	for (auto source : {"return;", "if (0) return;", "func void f() { return 1; }",
+						"func void f() { return }"}) {
+		Context cx;
+		calc(&cx, source);
+		EXPECT_TRUE(cx.has_error()) << source;
+		EXPECT_TRUE(cx.functions.empty());
+	}
 }
 
 int main(int argc, char **argv)
