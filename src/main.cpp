@@ -80,6 +80,7 @@ struct Parameter {
 class Function {
 public:
 	std::vector<Parameter> parameters;
+	std::optional<VariableType> return_type; // nullopt means void
 	SourceLocation location;
 	std::string symbol;
 	std::shared_ptr<Block> block;
@@ -200,7 +201,7 @@ public:
 		return message;
 	}
 	int breakable = 0;
-	bool parsing_function = false;
+	Function const *parsing_function = nullptr;
 	size_t call_depth = 0;
 	size_t max_call_depth = 64;
 	void push_error(std::string_view msg)
@@ -764,7 +765,7 @@ public:
 		SourceLocation location;
 		Operator op;
 		Variant operand;
-		std::variant<std::monostate, std::shared_ptr<ControlFlowIf>, std::shared_ptr<ControlFlowFor>, std::shared_ptr<ControlFlowWhile>, std::shared_ptr<ControlFlowDoWhile>> control_flow;
+		std::variant<std::monostate, VariableType, std::shared_ptr<ControlFlowIf>, std::shared_ptr<ControlFlowFor>, std::shared_ptr<ControlFlowWhile>, std::shared_ptr<ControlFlowDoWhile>> control_flow;
 		Instruction() = default;
 		Instruction(Operator op, Variant operand, SourceLocation loc)
 			: location(loc), op(op)
@@ -1272,11 +1273,27 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 			return 0;
 		}
 		s.remove_prefix(n);
+		Variant value;
+		if (cx->parsing_function->return_type) {
+			if (accept_next_char(cx, &s, ';')) {
+				cx->push_error("Expected return value in " + cx->parsing_function->symbol);
+				return 0;
+			}
+			auto expression = std::make_shared<Statement>();
+			n = parse_formula(cx, s, 0, expression.get());
+			if (cx->has_error()) return 0;
+			s.remove_prefix(n);
+			value = expression;
+		}
 		if (!accept_next_char(cx, &s, ';')) {
-			cx->push_error("Expected ';' after return in void function");
+			cx->push_error(cx->parsing_function->return_type ?
+						   "Expected ';' after return value" : "Expected ';' after return in void function");
 			return 0;
 		}
-		st->instructions.emplace_back(Operator(kw_return, 0), Variant{}, location);
+		st->instructions.emplace_back(Operator(kw_return, 0), value, location);
+		if (cx->parsing_function->return_type) {
+			st->instructions.back().control_flow = *cx->parsing_function->return_type;
+		}
 		return s.data() - head;
 	}
 	if (n > 0 && sym == kw_func) {
@@ -1625,15 +1642,13 @@ static std::optional<Variant> convert_value(Context *cx, VariableType type, Vari
 	return result;
 }
 
-static EvalStatus eval_body(Context *cx, Block const &body, Variant *ret)
+static EvalStatus eval_body(Context *cx, Block const &body, Variant *result)
 {
-	if (ret) {
-		*ret = {};
-	}
 	cx->local_scopes.emplace_back();
-	auto result = eval(cx, body);
+	auto [status, value] = eval(cx, body);
 	cx->local_scopes.pop_back();
-	return std::get<0>(result);
+	if (status == Return) *result = std::move(value);
+	return status;
 }
 
 class FunctionFrame {
@@ -1667,7 +1682,7 @@ static EvalStatus call_user_function(Context *cx, Function const &function, Call
 					   " arguments, got " + std::to_string(call.args.size()));
 		return Error;
 	}
-	if (!call.standalone) {
+	if (!function.return_type && !call.standalone) {
 		cx->push_error("Void function used as a value: " + function.symbol);
 		return Error;
 	}
@@ -1693,11 +1708,20 @@ static EvalStatus call_user_function(Context *cx, Function const &function, Call
 	FunctionFrame frame(*cx, call);
 	cx->local_scopes.push_back(std::move(parameters));
 	*result = {};
-	auto status = std::get<0>(eval(cx, *function.block));
-	return status == Return ? Normal : status;
+	auto [status, value] = eval(cx, *function.block);
+	if (status == Error) return Error;
+	if (function.return_type) {
+		if (status != Return) {
+			cx->location = function.location;
+			cx->push_error("Missing return value in " + function.symbol);
+			return Error;
+		}
+		*result = std::move(value);
+	}
+	return Normal;
 }
 
-static EvalStatus eval_loop(Context *cx, Block const &condition, Block const &body, bool run_first, Block const *update = nullptr)
+static EvalStatus eval_loop(Context *cx, Block const &condition, Block const &body, bool run_first, Variant *result, Block const *update = nullptr)
 {
 	while (true) {
 		if (!run_first) {
@@ -1709,7 +1733,7 @@ static EvalStatus eval_loop(Context *cx, Block const &condition, Block const &bo
 		}
 		run_first = false;
 		++cx->breakable;
-		auto status = eval_body(cx, body, nullptr);
+		auto status = eval_body(cx, body, result);
 		--cx->breakable;
 		if (status == Break) return Normal;
 		if (status != Normal) return status;
@@ -1726,14 +1750,27 @@ EvalStatus eval2(Context *cx, Statement const &st, Variant *left)
 	} restore{cx, cx->location};
 	for (Statement::Instruction const &f : st.instructions) {
 		cx->location = f.location;
-		if (f.op == kw_return) return Return;
+		if (f.op == kw_return) {
+			if (auto type = std::get_if<VariableType>(&f.control_flow)) {
+				auto value = rvalue(cx, f.operand);
+				if (cx->has_error()) return Error;
+				if (value.is_monostate()) {
+					cx->push_error("Expected a return value");
+					return Error;
+				}
+				auto converted = convert_value(cx, *type, value);
+				if (!converted) return Error;
+				*left = std::move(*converted);
+			}
+			return Return;
+		}
 		if (f.op == kw_if) {
 			auto const &branch = std::get<std::shared_ptr<ControlFlowIf>>(f.control_flow);
 			bool condition = boolean_cast(cx, f.operand);
 			if (cx->has_error()) return Error;
 			auto const &body = condition ? branch->then_block : branch->else_block;
 			if (body) {
-				auto status = eval_body(cx, *body, nullptr);
+				auto status = eval_body(cx, *body, left);
 				if (status != Normal) return status;
 			}
 			continue;
@@ -1741,15 +1778,15 @@ EvalStatus eval2(Context *cx, Statement const &st, Variant *left)
 		if (f.op == kw_for) {
 			auto const &loop = std::get<std::shared_ptr<ControlFlowFor>>(f.control_flow);
 			if (loop->init_expr && std::get<0>(eval(cx, *loop->init_expr)) == Error) return Error;
-			return eval_loop(cx, *loop->cond_expr, *loop->body_block, false, loop->update_expr.get());
+			return eval_loop(cx, *loop->cond_expr, *loop->body_block, false, left, loop->update_expr.get());
 		}
 		if (f.op == kw_while) {
 			auto const &loop = std::get<std::shared_ptr<ControlFlowWhile>>(f.control_flow);
-			return eval_loop(cx, *loop->cond_expr, *loop->body_block, false);
+			return eval_loop(cx, *loop->cond_expr, *loop->body_block, false, left);
 		}
 		if (f.op == kw_do) {
 			auto const &loop = std::get<std::shared_ptr<ControlFlowDoWhile>>(f.control_flow);
-			return eval_loop(cx, *loop->cond_expr, *loop->body_block, true);
+			return eval_loop(cx, *loop->cond_expr, *loop->body_block, true, left);
 		}
 		if (f.op == kw_break) {
 			// std::shared_ptr<ControlFlowBreak> const &cf_break = *std::get_if<std::shared_ptr<ControlFlowBreak>>(&f.control_flow);
@@ -1950,7 +1987,7 @@ std::tuple<EvalStatus, Variant> eval(Context *cx, Block const &block)
 		auto status = eval2(cx, st, &left);
 		if (cx->has_error()) return {Error, {}};
 		if (status != Normal) {
-			return {status, {}};
+			return {status, left};
 		}
 	}
 	return {Normal, left};
@@ -2001,8 +2038,9 @@ static std::optional<Function> parse_function_definition(Context *cx, std::strin
 {
 	std::string_view type;
 	int n = parse_symbol(cx, s, &type);
-	if (n == 0 || type != kw_void) {
-		cx->push_error("Expected 'void' after 'func' (only void functions are supported)");
+	auto return_type = function_value_type(type);
+	if (!return_type && type != kw_void) {
+		cx->push_error("Expected return type (void, i64, f64 or string)");
 		return std::nullopt;
 	}
 	s.remove_prefix(n);
@@ -2022,9 +2060,10 @@ static std::optional<Function> parse_function_definition(Context *cx, std::strin
 	auto body = std::make_shared<Block>();
 	Function function{name, body};
 	if (!parse_parameters(cx, s, function.parameters)) return std::nullopt;
-	cx->parsing_function = true;
+	function.return_type = return_type;
+	cx->parsing_function = &function;
 	n = parse_block_with_brace(cx, s, body.get());
-	cx->parsing_function = false;
+	cx->parsing_function = nullptr;
 	if (n == 0) {
 		cx->push_error("Expected '{' to start function body");
 		return std::nullopt;
@@ -3123,8 +3162,8 @@ TEST(Calc, InvalidFunctionDefinitions)
 		const char *diagnostic;
 	};
 	const Case cases[] = {
-		{"func", "Expected 'void'"},
-		{"func i64 f() {}", "only void"},
+		{"func", "Expected return type"},
+		{"func auto f() {}", "Expected return type"},
 		{"func void () {}", "Expected function name"},
 		{"func void f", "Expected '('"},
 		{"func void f f();", "Expected '('"},
@@ -3356,6 +3395,67 @@ TEST(Calc, InvalidParameters)
 		EXPECT_EQ(cx.call_depth, 0u);
 		EXPECT_TRUE(cx.local_scopes.empty());
 	}
+}
+
+TEST(Calc, TypedFunctionResult)
+{
+	EXPECT_EQ(calc_i64("func i64 twice(i64 n) { return n * 2; } twice(3) + 1"), 7);
+	EXPECT_EQ(calc_i64("func i64 trunc(f64 n) { return n; } trunc(3.9)"), 3);
+	EXPECT_EQ(calc_f64("func f64 one() { return 1; } one() / 2"), 0.5);
+	EXPECT_EQ(calc_string(R"(func string text(i64 x) { return x; } text(7) + "!")"), "7!");
+	EXPECT_EQ(calc_i64(R"(
+		func i64 factorial(i64 n) {
+			if (n <= 1) return 1;
+			return n * factorial(n - 1);
+		}
+		factorial(6)
+	)"), 720);
+}
+
+TEST(Calc, ReturnLocalFromLoop)
+{
+	Context cx;
+	auto value = calc(&cx, R"(
+		func string label(i64 n) {
+			for (n = n + 1; n < 5; n = 1 / 0) {
+				do {
+					string local = n;
+					if (n == 3) return local;
+				} while (0);
+			}
+			return "other";
+		}
+		label(2)
+	)");
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	EXPECT_EQ(value.to_string(), "3");
+	EXPECT_TRUE(cx.local_scopes.empty());
+	EXPECT_TRUE(cx.calls.empty());
+	EXPECT_EQ(cx.breakable, 0);
+}
+
+TEST(Calc, ReturnValueErrors)
+{
+	for (auto source : {"func i64 f() { return; }", "func i64 f() { return 1 }",
+						"func i64 f() { if (0) return 1; }", R"(func i64 f() { return "bad"; })",
+						"func i64 f() { return 1 / 0; }", "func i64 f() { auto n; return n; }",
+						"func void g() {} func i64 f() { return g(); }"}) {
+		SCOPED_TRACE(source);
+		Context cx;
+		cx.set_variable("x", int64_t{7});
+		calc(&cx, std::string(source) + " x = f(); x = 99;");
+		EXPECT_TRUE(cx.has_error());
+		EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 7);
+		EXPECT_TRUE(cx.local_scopes.empty());
+		EXPECT_EQ(cx.call_depth, 0u);
+	}
+}
+
+TEST(Calc, ReturnConversionDiagnostic)
+{
+	Context cx;
+	calc(&cx, "func i64 bad() {\n  return \"x\";\n}\nbad();");
+	EXPECT_EQ(cx.diagnostic(), "2:3: Unexpected characters after integer\n  bad called at 4:1");
 }
 
 int main(int argc, char **argv)
