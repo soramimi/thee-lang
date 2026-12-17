@@ -49,7 +49,7 @@ static inline int scan_space(Context *cx, std::string_view s)
 	return scan_space(cx, s.data(), s.data() + s.size());
 }
 
-enum class VariableType { Auto, I64, F64, String };
+enum class VariableType { Auto, I64, F64, String, StringView };
 struct Variable;
 
 class Symbol {
@@ -105,15 +105,124 @@ public:
 	}
 };
 
+class String {
+public:
+	std::shared_ptr<std::string> string_;
+	String() = default;
+	String(std::string const &s)
+		: string_(std::make_shared<std::string>(s))
+	{
+	}
+	size_t size() const
+	{
+		return string_ ? string_->size() : 0;
+	}
+	bool empty() const
+	{
+		return size() == 0;
+	}
+	std::string to_stdstring() const
+	{
+		return string_ ? *string_ : std::string();
+	}
+	operator bool () const
+	{
+		return (bool)string_;
+	}
+};
+
+class StringView {
+public:
+	std::weak_ptr<std::string> string_;
+	size_t offset_ = 0;
+	size_t length_ = 0;
+	StringView() = default;
+	StringView(std::shared_ptr<std::string> s, size_t off, size_t len)
+		: string_(s)
+		, offset_(off)
+		, length_(len)
+	{
+	}
+	StringView(String const &s)
+		: string_(s.string_)
+		, offset_(0)
+		, length_(s.size())
+	{
+	}
+	String to_string() const
+	{
+		auto s = string_.lock();
+		if (!s) return {};
+		std::string_view v(s->data() + offset_, length_);
+		return String(std::string{v});
+	}
+	operator bool () const
+	{
+		return !string_.expired();
+	}
+};
+
+class StringViewLocker {
+public:
+	std::shared_ptr<std::string> string_;
+	std::string_view view_;
+	StringViewLocker() = default;
+	StringViewLocker(StringView const &s)
+	{
+		string_ = s.string_.lock();
+		if (string_) {
+			view_ = std::string_view(string_->data() + s.offset_, s.length_);
+		}
+	}
+	size_t size() const
+	{
+		return view_.size();
+	}
+	bool empty() const
+	{
+		return view_.empty();
+	}
+	void remove_prefix(size_t n)
+	{
+		if (n > view_.size()) n = view_.size();
+		view_.remove_prefix(n);
+	}
+	void remove_suffix(size_t n)
+	{
+		if (n > view_.size()) n = view_.size();
+		view_.remove_suffix(n);
+	}
+	StringView view() const
+	{
+		if (string_) {
+			return StringView(string_, view_.data() - string_->data(), view_.size());
+		}
+		return {};
+	}
+	StringView slice(size_t start, size_t stop) const
+	{
+		std::string_view newview = view_;
+		if (start > newview.size()) start = newview.size();
+		if (stop > newview.size()) stop = newview.size();
+		if (start > stop) start = stop;
+		return StringView(string_, newview.data() - string_->data() + start, stop - start);
+	}
+	operator std::string_view () const
+	{
+		return view_;
+	}
+};
+
 class Variant {
 public:
-	std::variant<std::monostate, double, int64_t, std::string, Symbol, std::shared_ptr<Define>, std::shared_ptr<Statement>, std::shared_ptr<CallFunction>> value;
+	std::variant<std::monostate, double, int64_t, String, StringView, Symbol, std::shared_ptr<Define>, std::shared_ptr<Statement>, std::shared_ptr<CallFunction>> value;
 	Variant()
 	{
 	}
 	Variant(double v) : value(v) {}
 	Variant(int64_t v) : value(v) {}
-	Variant(std::string s) : value(std::string(s)) {}
+	Variant(std::string const &s) : value(String{s}) {}
+	Variant(StringView s) : value(s) {}
 	Variant(Symbol const &s) : value(s) {}
 	Variant(std::shared_ptr<Statement> st) : value(st) {}
 	Variant(std::shared_ptr<CallFunction> func) : value(func) {}
@@ -132,13 +241,18 @@ public:
 	}
 	bool is_string() const
 	{
-		return std::holds_alternative<std::string>(value);
+		return std::holds_alternative<String>(value);
+	}
+	bool is_strview() const
+	{
+		return std::holds_alternative<StringView>(value);
 	}
 	bool is_symbol() const
 	{
 		return std::holds_alternative<Symbol>(value);
 	}
-	std::string to_string() const;
+	std::string to_stdstring() const;
+	StringView to_strview() const;
 	double to_f64(Context *cx) const;
 	int64_t to_i64(Context *cx) const;
 };
@@ -245,10 +359,17 @@ public:
 	std::unordered_map<std::string, Function> functions;
 };
 
-std::string Variant::to_string() const
+std::string Variant::to_stdstring() const
 {
 	if (is_string()) {
-		return std::get<std::string>(value);
+		String const &s = std::get<String>(value);
+		assert(s.string_);
+		return *s.string_;
+	}
+	if (is_strview()) {
+		StringView const &s = std::get<StringView>(value);
+		assert(s);
+		return s.to_string().to_stdstring();
 	}
 	if (is_f64()) {
 		std::string out(50, '\0');
@@ -275,6 +396,19 @@ std::string Variant::to_string() const
 	return {};
 }
 
+StringView Variant::to_strview() const
+{
+	if (is_string()) {
+		String const &s = std::get<String>(value);
+		assert(s.string_);
+		return StringView(s);
+	}
+	if (is_strview()) {
+		return std::get<StringView>(value);
+	}
+	return {};
+}
+
 double Variant::to_f64(Context *cx) const
 {
 	if (is_f64()) {
@@ -285,8 +419,9 @@ double Variant::to_f64(Context *cx) const
 	}
 	if (is_string()) {
 		double val = 0;
-		std::string const &str = std::get<std::string>(value);
-		std::string_view s = str;
+		String const &str = std::get<String>(value);
+		assert(str.string_);
+		std::string_view s = *str.string_;
 		int n;
 		
 		n = parse_number(cx, s.data(), s.data() + s.size(), &val);
@@ -326,10 +461,11 @@ int64_t Variant::to_i64(Context *cx) const
 		return static_cast<int64_t>(v);
 	}
 	if (is_string()) {
-		const std::string &s = std::get<std::string>(value);
+		String const &s = std::get<String>(value);
+		assert(s.string_);
 		size_t consumed = 0;
 		bool overflowed = false;
-		int64_t n = toi<int64_t>(s, &consumed, &overflowed);
+		int64_t n = toi<int64_t>(*s.string_, &consumed, &overflowed);
 		if (overflowed) {
 			cx->push_error("Integer overflow");
 			return 0;
@@ -660,21 +796,41 @@ static constexpr std::string_view kw_func = "func";
 static constexpr std::string_view kw_f64 = "f64";
 static constexpr std::string_view kw_i64 = "i64";
 static constexpr std::string_view kw_string = "string";
+static constexpr std::string_view kw_strview = "strview";
 static constexpr std::string_view kw_auto = "auto";
 static constexpr std::string_view kw_void = "void";
+
+static bool is_type_name(std::string_view sym)
+{
+	return sym == kw_f64 || sym == kw_i64 || sym == kw_string || sym == kw_strview || sym == kw_auto;
+}
 
 static bool is_reserved_name(std::string_view name)
 {
 	static constexpr std::string_view names[] = {
-		kw_if, kw_else, kw_for, kw_while, kw_do, kw_break, kw_return, kw_func,
-		kw_f64, kw_i64, kw_string, kw_auto, kw_void,
-		"NaN", "Infinity",
+		kw_if,
+		kw_else,
+		kw_for,
+		kw_while,
+		kw_do,
+		kw_break,
+		kw_return,
+		kw_func,
+		kw_f64,
+		kw_i64,
+		kw_string,
+		kw_strview,
+		kw_auto,
+		kw_void,
+		"NaN",
+		"Infinity",
 	};
 	return std::find(std::begin(names), std::end(names), name) != std::end(names);
 }
 
 static constexpr std::string_view fn_sqrt = "sqrt";
 static constexpr std::string_view fn_hypot = "hypot";
+static constexpr std::string_view fn_slice = "slice";
 static constexpr std::string_view fn_print = "print";
 static constexpr std::string_view fn_println = "println";
 static constexpr std::string_view fn_eprint = "eprint";
@@ -805,6 +961,30 @@ static Variant eval_argument(Context *cx, Statement const &arg)
 	return status == Error ? Variant{} : rvalue(cx, value);
 }
 
+std::optional<StringView> require_strview_argument(Context *cx, Statement const &st)
+{
+	Variant arg = eval_argument(cx, st);
+	if (cx->has_error()) return {};
+	if (arg.is_string()) {
+		return std::get<String>(arg.value);
+	} else if (arg.is_strview()) {
+		return std::get<StringView>(arg.value);
+	}
+	return std::nullopt;
+}
+
+std::optional<String> require_string_argument(Context *cx, Statement const &st)
+{
+	Variant arg = eval_argument(cx, st);
+	if (cx->has_error()) return {};
+	if (arg.is_string()) {
+		return std::get<String>(arg.value);
+	} else if (arg.is_strview()) {
+		return std::get<StringView>(arg.value).to_string();
+	}
+	return std::nullopt;
+}
+
 Variant lib_math_sqrt(Context *cx, std::vector<Statement> const &args)
 {
 	if (args.size() != 1) {
@@ -848,12 +1028,39 @@ static std::string sprint_(Context *cx, std::vector<Statement> const &args, bool
 		if (i != 0) {
 			line += ' ';
 		}
-		line += arg.to_string();
+		line += arg.to_stdstring();
 	}
 	if (ln) {
 		line += '\n';
 	}
 	return line;	
+}
+
+Variant lib_std_slice(Context *cx, std::vector<Statement> const &args)
+{
+	if (args.size() != 3) {
+		cx->push_error("slice() takes exactly three arguments");
+		return {};
+	}
+	auto s = require_strview_argument(cx, args[0]);
+	if (cx->has_error()) return {};
+	if (!s) {
+		cx->push_error("First argument of slice must be a string or strview");
+		return {};
+	}
+	StringView sv = *s;
+	Variant arg1 = eval_argument(cx, args[1]);
+	if (cx->has_error()) return {};
+	int64_t start = arg1.to_i64(cx);
+	if (cx->has_error()) return {};
+	Variant arg2 = eval_argument(cx, args[2]);
+	if (cx->has_error()) return {};
+	int64_t stop = arg2.to_i64(cx);
+	if (cx->has_error()) return {};
+	
+	StringViewLocker svl(sv);
+	sv = svl.slice(start, stop);
+	return sv;
 }
 
 Variant lib_std_print(Context *cx, std::vector<Statement> const &args)
@@ -886,18 +1093,28 @@ Variant lib_std_eprintln(Context *cx, std::vector<Statement> const &args)
 
 static std::string printf_(Context *cx, std::vector<Statement> const &args)
 {
-	fmt f;
-	std::string s;
+	String str;
+	
 	if (args.size() > 0) {
-		Variant arg = eval_argument(cx, args[0]);
+		auto s = require_string_argument(cx, args[0]);
+		if (!s) {
+			cx->push_error("First argument of printf must be a string");
+			return {};
+		}
 		if (cx->has_error()) return {};
-		s = arg.to_string();
+		str = *s;
+	} else {
+		cx->push_error("printf() requires at least one argument");
+		return {};
 	}
-	f.reset(0, s);
+	assert(str);
+	
+	std::string s{str.to_stdstring()};
+	fmt f(s);
 	for (size_t i = 1; i < args.size(); i++) {
 		Variant arg = eval_argument(cx, args[i]);
 		if (cx->has_error()) return {};
-		f.arg(arg.to_string());
+		f.arg(arg.to_stdstring());
 	}
 	return f.str();
 }
@@ -927,6 +1144,7 @@ typedef Variant (*function_t)(Context *cx, std::vector<Statement> const &args);
 std::unordered_map<std::string_view, function_t> const builtin_function_map = {
 { fn_sqrt, lib_math_sqrt },
 { fn_hypot, lib_math_hypot },
+{ fn_slice, lib_std_slice},
 { fn_print, lib_std_print },
 { fn_println, lib_std_println },
 { fn_eprint, lib_std_eprint },
@@ -1471,7 +1689,7 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 		
 		(void)accept_next_char(cx, &s, ';');
 		return s.data() - head;
-	} else if (n > 0 && (sym == kw_f64 || sym == kw_i64 || sym == kw_string || sym == kw_auto)) {
+	} else if (n > 0 && is_type_name(sym)) {
 		s.remove_prefix(n);
 		do {
 			std::string_view name;
@@ -1497,7 +1715,10 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 				initial = int64_t{0};
 			} else if (sym == kw_string) {
 				def->type = VariableType::String;
-				initial = std::string{};
+				initial = std::string();
+			} else if (sym == kw_strview) {
+				def->type = VariableType::StringView;
+				initial = StringView();
 			}
 			
 			if (accept_next_char(cx, &s, '=')) {
@@ -1619,7 +1840,7 @@ bool boolean_cast(Context *cx, Variant const &v)
 	} else if (right.is_f64()) {
 		return right.to_f64(cx) != 0.0;
 	} else if (right.is_string()) {
-		return !right.to_string().empty();
+		return !right.to_stdstring().empty();
 	} else if (right.is_monostate()) {
 		return false;
 	} else {
@@ -1636,7 +1857,14 @@ static std::optional<Variant> convert_value(Context *cx, VariableType type, Vari
 	} else if (type == VariableType::I64) {
 		result = value.to_i64(cx);
 	} else if (type == VariableType::String) {
-		result = value.to_string();
+		result = value.to_stdstring();
+	} else if (type == VariableType::StringView) {
+		StringView sv = value.to_strview();
+		if (sv) {
+			result = sv;
+		} else {
+			cx->push_error("Cannot convert to string_view: temporary value");
+		}
 	} else if (type == VariableType::Auto) {
 		result = value;
 	} else {
@@ -1861,9 +2089,9 @@ EvalStatus eval2(Context *cx, Statement const &st, Variant *left)
 				cx->push_error("Left-hand side of assignment must be a variable");
 				return Error;
 			}
-		} else if ((left->is_monostate() || left->is_string()) && right.is_string()) {
-			std::string x = rvalue(cx, *left).to_string();
-			std::string y = rvalue(cx, right).to_string();
+		} else if ((left->is_monostate() || left->is_string() || left->is_strview()) && (right.is_string() || right.is_strview())) {
+			std::string x = rvalue(cx, *left).to_stdstring();
+			std::string y = rvalue(cx, right).to_stdstring();
 			if (f.op == op_add) {
 				left->value = x + y;
 			} else if (f.op == op_sub) {
@@ -2002,6 +2230,7 @@ static std::optional<VariableType> function_value_type(std::string_view type)
 	if (type == kw_i64) return VariableType::I64;
 	if (type == kw_f64) return VariableType::F64;
 	if (type == kw_string) return VariableType::String;
+	if (type == kw_strview) return VariableType::StringView;
 	return std::nullopt;
 }
 
@@ -2159,7 +2388,7 @@ std::string calc_string(std::string_view s)
 		fprintf(stderr, "error: %s\n", cx.diagnostic().c_str());
 		return {};
 	}
-	return var.to_string();
+	return var.to_stdstring();
 }
 
 TEST(Calc, Double)
@@ -2672,7 +2901,7 @@ TEST(Calc, VariableArguments)
 	testing::internal::CaptureStdout();
 	calc(&cx, "println(x)");
 	EXPECT_EQ(testing::internal::GetCapturedStdout(), "9\n");
-	EXPECT_EQ(calc(&cx, R"(sprintf("%d", y))").to_string(), "2");
+	EXPECT_EQ(calc(&cx, R"(sprintf("%d", y))").to_stdstring(), "2");
 	EXPECT_DOUBLE_EQ(calc(&cx, "sqrt(x = x + 7)").to_f64(&cx), 4);
 	EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 16);
 	EXPECT_FALSE(cx.has_error()) << cx.what_error();
@@ -2708,9 +2937,9 @@ TEST(Calc, StringComparison)
 
 TEST(Calc, LargeFloatOutput)
 {
-	EXPECT_EQ(Variant(1.5).to_string(), "1.500000");
+	EXPECT_EQ(Variant(1.5).to_stdstring(), "1.500000");
 	for (double v : {1e100, std::numeric_limits<double>::max(), std::numeric_limits<double>::lowest()}) {
-		auto s = Variant(v).to_string();
+		auto s = Variant(v).to_stdstring();
 		ASSERT_GE(s.size(), 7u);
 		EXPECT_EQ(s.substr(s.size() - 7), ".000000");
 		double parsed = 0;
@@ -2797,8 +3026,8 @@ TEST(Calc, CopyVariablePreservesType)
 	auto text = calc(&cx, R"(y = "old"; x = y; y = "new"; x)");
 	ASSERT_FALSE(cx.has_error()) << cx.what_error();
 	ASSERT_TRUE(text.is_string());
-	EXPECT_EQ(text.to_string(), "old");
-	EXPECT_EQ(cx.get_variable("y").to_string(), "new");
+	EXPECT_EQ(text.to_stdstring(), "old");
+	EXPECT_EQ(cx.get_variable("y").to_stdstring(), "new");
 }
 
 TEST(Calc, FunctionArgumentSideEffects)
@@ -2870,8 +3099,8 @@ TEST(Calc, FloatOutputBufferBoundary)
 {
 	// 2^140 has 43 decimal digits. The decimal point and six zeros fill 50 bytes.
 	const std::string expected = "1393796574908163946345982392040522594123776.000000";
-	EXPECT_EQ(Variant(0x1p140).to_string(), expected);
-	EXPECT_EQ(Variant(-0x1p140).to_string(), "-" + expected);
+	EXPECT_EQ(Variant(0x1p140).to_stdstring(), expected);
+	EXPECT_EQ(Variant(-0x1p140).to_stdstring(), "-" + expected);
 
 	Context cx;
 	cx.set_variable("x", -0x1p140);
@@ -2953,7 +3182,7 @@ x = "abc";
 )--");
 		Variant x = cx.get_variable("x");
 		EXPECT_TRUE(x.is_string());
-		EXPECT_EQ(x.to_string(), "abc");
+		EXPECT_EQ(x.to_stdstring(), "abc");
 	}
 	{
 		Context cx;
@@ -2962,7 +3191,7 @@ string x = "abc";
 )--");
 		Variant x = cx.get_variable("x");
 		EXPECT_TRUE(x.is_string());
-		EXPECT_EQ(x.to_string(), "abc");
+		EXPECT_EQ(x.to_stdstring(), "abc");
 	}
 	{
 		Context cx;
@@ -2973,7 +3202,7 @@ string z = x + y;
 )--");
 		Variant z = cx.get_variable("z");
 		EXPECT_TRUE(z.is_string());
-		EXPECT_EQ(z.to_string(), "abcdef");
+		EXPECT_EQ(z.to_stdstring(), "abcdef");
 	}
 	{
 		Context cx;
@@ -2984,7 +3213,7 @@ auto z = x / y;
 )--");
 		Variant z = cx.get_variable("z");
 		EXPECT_TRUE(z.is_string());
-		EXPECT_EQ(z.to_string(), "abc/def");
+		EXPECT_EQ(z.to_stdstring(), "abc/def");
 	}
 }
 
@@ -3034,7 +3263,7 @@ TEST(Calc, InitializeFromVariable)
 	EXPECT_EQ(cx.get_variable("b").to_i64(&cx), 42);
 	EXPECT_TRUE(cx.get_variable("f").is_f64());
 	EXPECT_EQ(cx.get_variable("f").to_f64(&cx), 42);
-	EXPECT_EQ(cx.get_variable("t").to_string(), "abc");
+	EXPECT_EQ(cx.get_variable("t").to_stdstring(), "abc");
 	EXPECT_TRUE(cx.get_variable("copy").is_i64());
 	EXPECT_EQ(calc(&cx, "copy + 1").to_i64(&cx), 43);
 }
@@ -3048,7 +3277,7 @@ TEST(Calc, AutoReassignment)
 	EXPECT_EQ(cx.get_variable("y").to_f64(&cx), 2.5);
 	calc(&cx, R"(x = "abc"; y = x; fixed = 3.5;)");
 	ASSERT_FALSE(cx.has_error()) << cx.what_error();
-	EXPECT_EQ(cx.get_variable("y").to_string(), "abc");
+	EXPECT_EQ(cx.get_variable("y").to_stdstring(), "abc");
 	EXPECT_TRUE(cx.get_variable("fixed").is_i64());
 	EXPECT_EQ(cx.get_variable("fixed").to_i64(&cx), 3);
 }
@@ -3081,7 +3310,7 @@ TEST(Calc, AssignmentResultUsesStoredType)
 	EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 0);
 	auto text = calc(&cx, "string s; s = 42;");
 	ASSERT_TRUE(text.is_string());
-	EXPECT_EQ(text.to_string(), "42");
+	EXPECT_EQ(text.to_stdstring(), "42");
 	EXPECT_EQ(calc_f64("f64 a; (a = 1) / 2"), 0.5);
 }
 
@@ -3432,7 +3661,7 @@ TEST(Calc, ReturnLocalFromLoop)
 		label(2)
 	)");
 	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
-	EXPECT_EQ(value.to_string(), "3");
+	EXPECT_EQ(value.to_stdstring(), "3");
 	EXPECT_TRUE(cx.local_scopes.empty());
 	EXPECT_TRUE(cx.calls.empty());
 	EXPECT_EQ(cx.breakable, 0);
@@ -3462,8 +3691,23 @@ TEST(Calc, ReturnConversionDiagnostic)
 	EXPECT_EQ(cx.diagnostic(), "2:3: Unexpected characters after integer\n  bad called at 4:1");
 }
 
+void debug1()
+{
+	Context cx;
+	Variant v = calc(&cx, R"--(
+string s = "Hello, world";
+strview v = s;
+string t = slice(v, 2, 10);
+printf("%s\n", slice(t, 1, 7));
+)--");
+}
+
 int main(int argc, char **argv)
 {
+	if (1) {
+		debug1();
+	}
+
 	::testing::InitGoogleTest(&argc, argv);
 	return RUN_ALL_TESTS();
 }
