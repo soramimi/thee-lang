@@ -1,0 +1,30 @@
+#ifndef THEEFUNC_H
+#define THEEFUNC_H
+
+#include "theelang.h"
+
+namespace theelang {
+
+Variant lib_math_sqrt(Context *cx, std::vector<Statement> const &args);
+
+Variant lib_math_hypot(Context *cx, std::vector<Statement> const &args);
+
+Variant lib_std_slice(Context *cx, std::vector<Statement> const &args);
+
+Variant lib_std_print(Context *cx, std::vector<Statement> const &args);
+
+Variant lib_std_println(Context *cx, std::vector<Statement> const &args);
+
+Variant lib_std_eprint(Context *cx, std::vector<Statement> const &args);
+
+Variant lib_std_eprintln(Context *cx, std::vector<Statement> const &args);
+
+Variant lib_std_printf(Context *cx, std::vector<Statement> const &args);
+
+Variant lib_std_eprintf(Context *cx, std::vector<Statement> const &args);
+
+Variant lib_std_sprintf(Context *cx, std::vector<Statement> const &args);
+
+} // namespace theelang
+
+#endif // THEEFUNC_H

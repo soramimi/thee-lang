@@ -14,11 +14,17 @@ INCLUDEPATH += $$PWD/../src
 
 SOURCES += \
         ../src/checked_operator.cpp \
-        ../src/main.cpp
+        ../src/main.cpp \
+        ../src/tests.cpp \
+        ../src/theefunc.cpp \
+        ../src/theelang.cpp
 
 HEADERS += \
     ../src/checked_operator.h \
     ../src/fmt.h \
     ../src/joinpath.h \
     ../src/strformat.h \
+    ../src/tests.h \
+    ../src/theefunc.h \
+    ../src/theelang.h \
     ../src/toi.h

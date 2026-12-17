@@ -1,0 +1,181 @@
+#include "theefunc.h"
+#include <cmath>
+
+namespace theelang {
+
+Variant lib_math_sqrt(Context *cx, const std::vector<Statement> &args)
+{
+	if (args.size() != 1) {
+		cx->push_error("sqrt() takes exactly one argument");
+		return {};
+	}
+	Variant arg1 = eval_argument(cx, args.front());
+	if (cx->has_error()) return {};
+	double v = arg1.to_f64(cx);
+	if (cx->has_error()) return {};
+	if (v < 0.0) {
+		cx->push_error("Cannot take square root of negative number");
+		return std::nan("");
+	}
+	return std::sqrt(v);
+}
+
+Variant lib_math_hypot(Context *cx, const std::vector<Statement> &args)
+{
+	if (args.size() != 2) {
+		cx->push_error("hypot() takes exactly two arguments");
+		return {};
+	}
+	Variant arg1 = eval_argument(cx, args[0]);
+	if (cx->has_error()) return {};
+	double x = arg1.to_f64(cx);
+	if (cx->has_error()) return {};
+	Variant arg2 = eval_argument(cx, args[1]);
+	if (cx->has_error()) return {};
+	double y = arg2.to_f64(cx);
+	if (cx->has_error()) return {};
+	return std::hypot(x, y);
+}
+
+std::string sprint_(Context *cx, const std::vector<Statement> &args, bool ln)
+{
+	std::string line;
+	for (size_t i = 0; i < args.size(); i++) {
+		Variant arg = eval_argument(cx, args[i]);
+		if (cx->has_error()) return {};
+		if (i != 0) {
+			line += ' ';
+		}
+		if (arg.is_string() || arg.is_strview()) {
+			line.append(*arg.to_strview().bytes());
+		} else {
+			line += arg.to_stdstring();
+		}
+	}
+	if (ln) {
+		line += '\n';
+	}
+	return line;
+}
+
+Variant lib_std_slice(Context *cx, const std::vector<Statement> &args)
+{
+	if (args.size() != 3) {
+		cx->push_error("slice() takes exactly three arguments");
+		return {};
+	}
+	auto argument_error = [&](size_t i, std::string const &message) {
+		if (!args[i].instructions.empty()) cx->location = args[i].instructions.front().location;
+		cx->push_error("slice() argument " + std::to_string(i + 1) + ": " + message);
+	};
+	auto type_name = [](Variant const &v) -> std::string {
+		if (v.is_i64()) return "i64";
+		if (v.is_f64()) return "f64";
+		if (v.is_string()) return "string";
+		if (v.is_strview()) return "strview";
+		return "void";
+	};
+	auto source = eval_argument(cx, args[0]);
+	if (cx->has_error()) return {};
+	if (!source.is_string() && !source.is_strview()) {
+		argument_error(0, "expected string or strview, got " + type_name(source));
+		return {};
+	}
+	auto s = source.to_strview();
+	const size_t length = s.bytes()->size();
+	size_t indices[2];
+	for (size_t i = 1; i <= 2; ++i) {
+		auto arg = eval_argument(cx, args[i]);
+		if (cx->has_error()) return {};
+		if (!arg.is_i64()) {
+			argument_error(i, "expected i64, got " + type_name(arg));
+			return {};
+		}
+		auto index = std::get<int64_t>(arg.value);
+		if (index < 0) {
+			argument_error(i, "negative index " + std::to_string(index));
+			return {};
+		}
+		indices[i - 1] = std::min<uint64_t>(index, length);
+	}
+	return s.slice(indices[0], indices[1]);
+}
+
+Variant lib_std_print(Context *cx, const std::vector<Statement> &args)
+{
+	std::string line = sprint_(cx, args, false);
+	fwrite(line.c_str(), 1, line.size(), stdout);
+	return (int64_t)line.size();
+}
+
+Variant lib_std_println(Context *cx, const std::vector<Statement> &args)
+{
+	std::string line = sprint_(cx, args, true);
+	fwrite(line.c_str(), 1, line.size(), stdout);
+	return (int64_t)line.size();
+}
+
+Variant lib_std_eprint(Context *cx, const std::vector<Statement> &args)
+{
+	std::string line = sprint_(cx, args, false);
+	fwrite(line.c_str(), 1, line.size(), stderr);
+	return (int64_t)line.size();
+}
+
+Variant lib_std_eprintln(Context *cx, const std::vector<Statement> &args)
+{
+	std::string line = sprint_(cx, args, true);
+	fwrite(line.c_str(), 1, line.size(), stderr);
+	return (int64_t)line.size();
+}
+
+std::string printf_(Context *cx, const std::vector<Statement> &args)
+{
+	if (args.empty()) {
+		cx->push_error("printf() requires at least one argument");
+		return {};
+	}
+	auto format = require_strview_argument(cx, args[0]);
+	if (cx->has_error()) return {};
+	if (!format) {
+		cx->push_error("First argument of printf must be a string");
+		return {};
+	}
+	auto bytes = format->bytes();
+	if (!bytes) {
+		cx->push_error("Invalid strview");
+		return {};
+	}
+	// The formatter looks ahead past a trailing '%' for a second '%'.
+	std::string terminated(*bytes);
+	fmt f(terminated);
+	for (size_t i = 1; i < args.size(); i++) {
+		Variant arg = eval_argument(cx, args[i]);
+		if (cx->has_error()) return {};
+		// Non-string format specifiers may require a NUL-terminated argument.
+		f.arg(arg.to_stdstring());
+	}
+	return f.str();
+}
+
+Variant lib_std_printf(Context *cx, const std::vector<Statement> &args)
+{
+	std::string line = printf_(cx, args);
+	fwrite(line.c_str(), 1, line.size(), stdout);
+	return (int64_t)line.size();
+}
+
+Variant lib_std_eprintf(Context *cx, const std::vector<Statement> &args)
+{
+	std::string line = printf_(cx, args);
+	fwrite(line.c_str(), 1, line.size(), stderr);
+	return (int64_t)line.size();
+}
+
+Variant lib_std_sprintf(Context *cx, const std::vector<Statement> &args)
+{
+	return Variant(printf_(cx, args));
+}
+
+} // namespace theelang
+

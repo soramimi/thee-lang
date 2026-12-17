@@ -1,0 +1,1763 @@
+#include "theelang.h"
+#include "theefunc.h"
+#include <cassert>
+
+namespace theelang {
+
+std::unordered_map<std::string_view, function_t> const builtin_function_map = {
+{ fn_sqrt, lib_math_sqrt },
+{ fn_hypot, lib_math_hypot },
+{ fn_slice, lib_std_slice},
+{ fn_print, lib_std_print },
+{ fn_println, lib_std_println },
+{ fn_eprint, lib_std_eprint },
+{ fn_eprintln, lib_std_eprintln },
+{ fn_printf, lib_std_printf },
+{ fn_eprintf, lib_std_eprintf },
+{ fn_sprintf, lib_std_sprintf },
+};
+
+
+// Context
+
+Context::Scope &Context::current_scope()
+{
+	return local_scopes.empty() ? variables : local_scopes.back();
+}
+
+std::shared_ptr<Variable> Context::find_variable(const std::string &name) const
+{
+	for (auto scope = local_scopes.rbegin(); scope != local_scopes.rend(); ++scope) {
+		auto it = scope->find(name);
+		if (it != scope->end()) return it->second;
+	}
+	auto it = variables.find(name);
+	return it == variables.end() ? nullptr : it->second;
+}
+
+void Context::begin_source(std::string_view source)
+{
+	source_size = source.size();
+	line_starts = {0};
+	for (size_t i = 0; i < source.size(); ++i) {
+		if (source[i] == '\n') line_starts.push_back(i + 1);
+	}
+	location = {0, 1, 1};
+}
+
+void Context::locate(size_t remaining)
+{
+	if (line_starts.empty() || remaining > source_size) return;
+	size_t offset = source_size - remaining;
+	auto next = std::upper_bound(line_starts.begin(), line_starts.end(), offset);
+	location = {offset, size_t(next - line_starts.begin()), offset - next[-1] + 1};
+}
+
+std::string Context::diagnostic() const
+{
+	if (!error) return {};
+	auto position = [](SourceLocation const &loc) {
+		return std::to_string(loc.line) + ":" + std::to_string(loc.column);
+	};
+	std::string message = position(*error) + ": " + error->what();
+	for (auto const &call : error->calls) {
+		message += "\n  " + call.name + " called at " + position(call.location);
+	}
+	return message;
+}
+
+void Context::push_error(std::string_view msg)
+{
+	if (has_error()) return;
+	Error_ e;
+	static_cast<SourceLocation &>(e) = location;
+	e.calls = calls;
+	e.what_ = msg;
+	error = e;
+}
+
+bool Context::has_error() const
+{
+	return error.has_value();
+}
+
+std::string Context::what_error() const
+{
+	if (error.has_value()) {
+		return error->what();
+	}
+	return {};
+}
+
+void Context::set_variable(std::string_view name, const Variant &value)
+{
+	auto type = value.is_i64() ? VariableType::I64 :
+								 value.is_f64() ? VariableType::F64 :
+												  value.is_string() ? VariableType::String :
+																	  value.is_strview() ? VariableType::StringView : VariableType::Auto;
+	variables[std::string(name)] = std::make_shared<Variable>(Variable{type, value});
+}
+
+void Context::set_auto_variable(std::string_view name, const Variant &value)
+{
+	variables[std::string(name)] = std::make_shared<Variable>(Variable{VariableType::Auto, value});
+}
+
+Variant Context::get_variable(std::string_view name) const
+{
+	auto variable = find_variable(std::string(name));
+	return variable ? variable->value : Variant{};
+}
+
+// Variant
+
+std::string Variant::to_stdstring() const
+{
+	if (is_string() || is_strview()) {
+		return std::string(to_strview().bytes().value());
+	}
+	if (is_f64()) {
+		std::string out(50, '\0');
+		for (;;) {
+			auto [end, ec] = std::to_chars(out.data(), out.data() + out.size(),
+										   std::get<double>(value), std::chars_format::fixed, 6);
+			if (ec == std::errc{}) {
+				out.resize(end - out.data());
+				return out;
+			}
+			if (ec != std::errc::value_too_large) {
+				throw std::system_error(std::make_error_code(ec));
+			}
+			out.resize(out.size() * 2);
+		}
+	}
+	if (is_i64()) {
+		char out[50];
+		auto result = std::to_chars(out, out + sizeof(out), std::get<int64_t>(value));
+		if (result.ec == std::errc{}) {
+			return std::string(out, result.ptr);
+		}
+	}
+	return {};
+}
+
+StringView Variant::to_strview() const
+{
+	if (is_string()) {
+		String const &s = std::get<String>(value);
+		return StringView(s);
+	}
+	if (is_strview()) {
+		return std::get<StringView>(value);
+	}
+	return {};
+}
+
+double Variant::to_f64(Context *cx) const
+{
+	if (is_f64()) {
+		return std::get<double>(value);
+	}
+	if (is_i64()) {
+		return static_cast<double>(std::get<int64_t>(value));
+	}
+	if (is_string() || is_strview()) {
+		if (!validate_text(cx)) return std::nan("");
+		double val = 0;
+		auto s = *to_strview().bytes();
+		int n;
+
+		n = parse_number(cx, s.data(), s.data() + s.size(), &val);
+		if (n == 0 && !cx->has_error()) {
+			cx->push_error("Invalid floating-point number");
+		}
+		if (n > 0) {
+			s.remove_prefix(n);
+
+			n = scan_space(cx, s);
+			if (cx->has_error()) return 0.0;
+
+			s.remove_prefix(n);
+			if (!s.empty()) {
+				cx->push_error("Unexpected characters after number");
+			}
+			if (!cx->has_error()) {
+				return val;
+			}
+		}
+		return std::nan("");
+	}
+	return 0.0;
+}
+
+int64_t Variant::to_i64(Context *cx) const
+{
+	if (is_i64()) {
+		return std::get<int64_t>(value);
+	}
+	if (is_f64()) {
+		double v = std::get<double>(value);
+		if (!std::isfinite(v) || v < -0x1p63 || v >= 0x1p63) {
+			cx->push_error("Number is outside the integer range");
+			return 0;
+		}
+		return static_cast<int64_t>(v);
+	}
+	if (is_string() || is_strview()) {
+		if (!validate_text(cx)) return 0;
+		auto s = *to_strview().bytes();
+		size_t consumed = 0;
+		bool overflowed = false;
+		int64_t n = toi<int64_t>(s, &consumed, &overflowed);
+		if (overflowed) {
+			cx->push_error("Integer overflow");
+			return 0;
+		}
+		if (consumed == 0 || consumed != s.size()) {
+			cx->push_error("Unexpected characters after integer");
+			return 0;
+		}
+		return n;
+	}
+	if (!is_monostate()) cx->push_error("Cannot convert value to integer");
+	return 0;
+}
+
+//
+
+int scan_space(Context *cx, const char *begin, const char *end)
+{
+	constexpr bool allow_comment = true;
+
+	char const *ptr = begin;
+	while (ptr < end) {
+		if (std::isspace(static_cast<unsigned char>(*ptr))) {
+			ptr++;
+			continue;
+		}
+		if (allow_comment && *ptr == '/' && ptr + 1 < end) {
+			if (ptr[1] == '/') {
+				ptr += 2;
+				while (ptr < end && *ptr != '\r' && *ptr != '\n') {
+					ptr++;
+				}
+				continue;
+			}
+			if (ptr[1] == '*') {
+				ptr += 2;
+				while (1) {
+					if (ptr + 1 < end) {
+						if (*ptr == '*' && ptr[1] == '/') {
+							ptr += 2;
+							break;
+						}
+					} else {
+						cx->push_error("unterminated comment");
+						return 0;
+					}
+					ptr++;
+				}
+				continue;
+			}
+		}
+		break;
+	}
+	return int(ptr - begin);
+}
+
+bool validate_number(const char *start, const char *end, const char **out_end)
+{
+	char const *p = start;
+	if (p < end && *p == '-') {
+		p++;
+	}
+	if (p >= end) {
+		return false;
+	}
+	if (*p == '0') {
+		p++;
+	} else if (*p >= '1' && *p <= '9') {
+		p++;
+		while (p < end && std::isdigit(static_cast<unsigned char>(*p))) {
+			p++;
+		}
+	} else {
+		return false;
+	}
+	if (p < end && *p == '.') {
+		p++;
+		if (p >= end || !std::isdigit(static_cast<unsigned char>(*p))) {
+			return false;
+		}
+		while (p < end && std::isdigit(static_cast<unsigned char>(*p))) {
+			p++;
+		}
+	}
+	if (p < end && (*p == 'e' || *p == 'E')) {
+		p++;
+		if (p < end && (*p == '+' || *p == '-')) {
+			p++;
+		}
+		if (p >= end || !std::isdigit(static_cast<unsigned char>(*p))) {
+			return false;
+		}
+		while (p < end && std::isdigit(static_cast<unsigned char>(*p))) {
+			p++;
+		}
+	}
+	*out_end = p;
+	return true;
+}
+
+int parse_number(Context *cx, const char *begin, const char *end, double *out)
+{
+	constexpr bool allow_special_constant = true;
+
+	char const *ptr = begin;
+	ptr += scan_space(cx, ptr, end);
+	if (cx->has_error()) return 0;
+
+	double val = 0;
+
+	if (allow_special_constant) {
+		char const *p = ptr;
+		bool sign = false;
+		if (p < end && *p == '-') {
+			p++;
+			sign = true;
+		}
+		char const *word = p;
+		while (p < end && (std::isalnum(static_cast<unsigned char>(*p)) || *p == '_')) {
+			p++;
+		}
+		size_t len = p - word;
+		if (len == 8 && std::strncmp(word, "Infinity", 8) == 0) {
+			*out = sign ? -INFINITY : INFINITY;
+			return int(p - begin);
+		}
+		if (len == 3 && std::strncmp(word, "NaN", 3) == 0) {
+			*out = NAN;
+			return int(p - begin);
+		}
+	}
+
+	char const *start = ptr;
+	char const *num_end = nullptr;
+	if (!validate_number(start, end, &num_end)) {
+		return 0;
+	}
+	ptr = num_end;
+
+	auto [p2, ec] = std::from_chars(start, ptr, val);
+	if (ec == std::errc{}) {
+		(void)p2;
+		*out = val;
+		return int(ptr - begin);
+	}
+
+	return 0;
+}
+
+int parse_symbol(Context *cx, const char *begin, const char *end, std::string_view *out)
+{
+	char const *ptr = begin;
+	if (ptr < end) {
+		int c = (unsigned char)*ptr;
+		if (c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_') {
+			ptr++;
+			while (ptr < end) {
+				c = (unsigned char)*ptr;
+				if (c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_') {
+					ptr++;
+				} else {
+					break;
+				}
+			}
+			*out = std::string_view(begin, ptr - begin);
+			return int(ptr - begin);
+		}
+	}
+	return 0;
+}
+
+int parse_space(Context *cx, std::string_view s)
+{
+	cx->locate(s.size());
+	int n = scan_space(cx, s);
+	cx->locate(s.size() - n);
+	return n;
+}
+
+int parse_symbol(Context *cx, std::string_view s, std::string_view *out)
+{
+	char const *head = s.data();
+
+	int n;
+	n = parse_space(cx, s);
+	if (cx->has_error()) return 0;
+	s.remove_prefix(n);
+	if (s.empty()) return 0;
+
+	char const *begin = s.data();
+	char const *end = begin + s.size();
+	n = parse_symbol(cx, begin, end, out);
+	if (n == 0) return 0;
+	s.remove_prefix(n);
+	return s.data() - head;
+}
+
+int parse_string(Context *cx, const char *begin, const char *end, std::string *out)
+{
+	auto push_error = [&cx](std::string const &msg){
+		cx->push_error(msg);
+	};
+
+	char const *ptr = begin;
+	ptr += scan_space(cx, ptr, end);
+	if (cx->has_error()) return 0;
+
+	if (ptr < end && *ptr == '\"') {
+		ptr++;
+		std::string s;
+		s.reserve(static_cast<size_t>(end - ptr) + 10);
+		while (ptr < end) {
+			if (*ptr == '\"') {
+				*out = std::move(s);
+				ptr++;
+				return int(ptr - begin);
+			} else if (*ptr == '\\') {
+				ptr++;
+				if (ptr >= end) break;
+				char c = *ptr;
+				switch (c) {
+				case 'b': s.push_back('\b'); ptr++; break;
+				case 'n': s.push_back('\n'); ptr++; break;
+				case 'r': s.push_back('\r'); ptr++; break;
+				case 'f': s.push_back('\f'); ptr++; break;
+				case 't': s.push_back('\t'); ptr++; break;
+				case 'v': s.push_back('\v'); ptr++; break;
+				case '\\':
+				case '\"':
+					s.push_back(c); ptr++;
+					break;
+				case 'u':
+					{
+						ptr++;
+						auto parse_hex4 = [&](char const *p, uint32_t *out_unicode) -> int {
+							if (p + 4 > end) return 0;
+							for (int i = 0; i < 4; i++) {
+								if (!std::isxdigit(static_cast<unsigned char>(p[i]))) return 0;
+							}
+							char tmp[5] = { p[0], p[1], p[2], p[3], 0 };
+							*out_unicode = static_cast<uint32_t>(std::strtol(tmp, nullptr, 16));
+							return 4;
+						};
+						uint32_t unicode = 0;
+						int n = parse_hex4(ptr, &unicode);
+						if (n == 0) {
+							push_error("invalid unicode escape");
+							return 0;
+						}
+						ptr += n;
+						if (unicode >= 0xd800 && unicode < 0xdc00) {
+							uint32_t surrogate = 0;
+							if (ptr + 5 < end && ptr[0] == '\\' && ptr[1] == 'u') {
+								int n2 = parse_hex4(ptr + 2, &surrogate);
+								if (n2 == 4 && surrogate >= 0xdc00 && surrogate < 0xe000) {
+									ptr += 6;
+									unicode = ((unicode - 0xd800) << 10) + (surrogate - 0xdc00) + 0x10000;
+								} else {
+									push_error("invalid surrogate pair");
+									return 0;
+								}
+							} else {
+								push_error("unpaired high surrogate");
+								return 0;
+							}
+						} else if (unicode >= 0xdc00 && unicode < 0xe000) {
+							push_error("unpaired low surrogate");
+							return 0;
+						}
+						if (unicode >= 0x110000) {
+							push_error("invalid unicode code point");
+							return 0;
+						}
+						if (unicode < 0x80) {
+							s.push_back(static_cast<char>(unicode));
+						} else if (unicode < 0x800) {
+							s.push_back(static_cast<char>(((unicode >> 6) & 0x1f) | 0xc0));
+							s.push_back(static_cast<char>((unicode & 0x3f) | 0x80));
+						} else if (unicode < 0x10000) {
+							s.push_back(static_cast<char>(((unicode >> 12) & 0x0f) | 0xe0));
+							s.push_back(static_cast<char>(((unicode >> 6) & 0x3f) | 0x80));
+							s.push_back(static_cast<char>((unicode & 0x3f) | 0x80));
+						} else {
+							s.push_back(static_cast<char>(((unicode >> 18) & 0x07) | 0xf0));
+							s.push_back(static_cast<char>(((unicode >> 12) & 0x3f) | 0x80));
+							s.push_back(static_cast<char>(((unicode >> 6) & 0x3f) | 0x80));
+							s.push_back(static_cast<char>((unicode & 0x3f) | 0x80));
+						}
+						break;
+					}
+				default:
+					s.push_back(c);
+					ptr++;
+					break;
+				}
+			} else {
+				s.push_back(*ptr);
+				ptr++;
+			}
+		}
+	}
+	return 0; // unexpected end of string
+}
+
+bool is_type_name(std::string_view sym)
+{
+	return sym == kw_f64 || sym == kw_i64 || sym == kw_string || sym == kw_strview || sym == kw_auto;
+}
+
+bool is_reserved_name(std::string_view name)
+{
+	static constexpr std::string_view names[] = {
+		kw_if,
+		kw_else,
+		kw_for,
+		kw_while,
+		kw_do,
+		kw_break,
+		kw_return,
+		kw_func,
+		kw_f64,
+		kw_i64,
+		kw_string,
+		kw_strview,
+		kw_auto,
+		kw_void,
+		"NaN",
+		"Infinity",
+	};
+	return std::find(std::begin(names), std::end(names), name) != std::end(names);
+}
+
+Variant eval_argument(Context *cx, const Statement &arg)
+{
+	auto [status, value] = eval(cx, arg);
+	return status == Error ? Variant{} : rvalue(cx, value);
+}
+
+std::optional<StringView> require_strview_argument(Context *cx, const Statement &st)
+{
+	Variant arg = eval_argument(cx, st);
+	if (cx->has_error()) return {};
+	if (!arg.is_string() && !arg.is_strview()) return std::nullopt;
+	return arg.to_strview();
+}
+
+bool accept_next_char(Context *cx, std::string_view *s, char c)
+{
+	int n = parse_space(cx, *s);
+	if (cx->has_error()) return 0;
+	s->remove_prefix(n);
+
+	if (!s->empty() && (*s)[0] == c) {
+		s->remove_prefix(1);
+		return true;
+	}
+	return false;
+}
+
+int parse_factor(Context *cx, std::string_view s, Variant *var)
+{
+	char const *head = s.data();
+	auto Done = [&](){
+		return s.data() - head;
+	};
+	int n;
+	n = parse_space(cx, s);
+	if (cx->has_error()) return 0;
+	s.remove_prefix(n);
+
+	auto location = cx->location;
+	if (s.empty()) {
+		cx->push_error("Unexpected end of input");
+		return 0;
+	}
+	if (s[0] == '(') {
+		s.remove_prefix(1);
+		std::shared_ptr<Statement> st = std::make_shared<Statement>();
+		int n = parse_formula(cx, s, 0, st.get());
+		if (n == 0) return 0;
+		s.remove_prefix(n);
+		n = parse_space(cx, s);
+		if (cx->has_error()) return 0;
+		s.remove_prefix(n);
+		if (s.empty() || s[0] != ')') {
+			cx->push_error("Expected closing parenthesis");
+			return 0;
+		}
+		s.remove_prefix(1);
+		*var = st;
+		return Done();
+	}
+
+	if (s.size() > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+		std::string_view t = s;
+		t.remove_prefix(2);
+		size_t m = 0;
+		bool overflowed = false;
+		uint64_t v = toi<uint64_t, 16>(t, &m, &overflowed);
+		if (overflowed) {
+			cx->push_error("Integer overflow");
+			return 0;
+		}
+		if (m > 0) {
+			n = int(m);
+			t.remove_prefix(n);
+			*var = i64_from_bits(v);
+			s = t;
+			return Done();
+		}
+	}
+
+	char const *begin = s.data();
+	char const *end = begin + s.size();
+	// A minus before hexadecimal is an operator applied to the bit-pattern literal.
+	bool const negative_hex = s.size() > 3 && s[0] == '-' && s[1] == '0' && (s[2] == 'x' || s[2] == 'X');
+	if (!negative_hex) {
+		char const *number_end = nullptr;
+		if (validate_number(begin, end, &number_end)) {
+			std::string_view token(begin, number_end - begin);
+			if (token.find_first_of(".eE") == std::string_view::npos) {
+				int64_t integer = 0;
+				auto [next, ec] = std::from_chars(begin, number_end, integer);
+				if (ec == std::errc::result_out_of_range) {
+					cx->push_error("Integer overflow");
+					return 0;
+				}
+				if (ec == std::errc{} && next == number_end) {
+					s.remove_prefix(token.size());
+					*var = integer;
+					return Done();
+				}
+			}
+		}
+
+		double val = 0;
+		n = parse_number(cx, begin, end, &val);
+		if (n > 0) {
+			s.remove_prefix(n);
+			*var = val;
+			return Done();
+		}
+	}
+
+	{
+		std::string_view symbol;
+		n = parse_symbol(cx, begin, end, &symbol);
+		if (cx->has_error()) return 0;
+		if (n > 0) {
+			s.remove_prefix(n);
+			if (!s.empty()) {
+				if (s[0] == '(') {
+					s.remove_prefix(1);
+					std::shared_ptr<CallFunction> func = std::make_shared<CallFunction>();
+					if (accept_next_char(cx, &s, ')')) {
+						// pass: no arguments
+					} else {
+						while (1) {
+							Statement st;
+							int n = parse_formula(cx, s, 0, &st);
+							if (n == 0) return 0;
+							s.remove_prefix(n);
+							n = parse_space(cx, s);
+							if (cx->has_error()) return 0;
+							s.remove_prefix(n);
+							func->args.push_back(std::move(st));
+							if (!s.empty() && s[0] == ',') {
+								s.remove_prefix(1);
+								continue;
+							} else {
+								break;
+							}
+						}
+						if (!accept_next_char(cx, &s, ')')) {
+							cx->push_error("Expected closing parenthesis");
+							return 0;
+						}
+					}
+					func->location = location;
+					func->symbol = std::string(symbol);
+					*var = func;
+					return Done();
+				} else {
+					Symbol sym;
+					sym.name = std::string(symbol);
+					*var = sym;
+					return Done();
+				}
+			}
+			var->value = symbol;
+			return Done();
+		}
+	}
+
+	{
+		std::string str;
+		n = parse_string(cx, begin, end, &str);
+		if (cx->has_error()) return 0;
+		if (n > 0) {
+			s.remove_prefix(n);
+			var->value = std::move(str);
+			return Done();
+		}
+	}
+
+	if (s[0] == '-') {
+		s.remove_prefix(1);
+		Variant var2;
+		n = parse_factor(cx, s, &var2);
+		if (cx->has_error()) {
+			return 0;
+		}
+		if (n > 0) {
+			s.remove_prefix(n);
+			std::shared_ptr<Statement> st = std::make_shared<Statement>();
+			st->instructions.emplace_back(Operator(op_sub, 1), var2, location);
+			*var = st;
+			return Done();
+		}
+	}
+
+	if (!cx->has_error()) {
+		cx->push_error("Unexpected token");
+	}
+	return 0;
+}
+
+int parse_binary_operator(Context *cx, std::string_view s, Operator *op_out)
+{
+	char const *head = s.data();
+
+	int n = parse_space(cx, s);
+	if (cx->has_error()) return 0;
+	s.remove_prefix(n);
+
+	auto Match = [&](size_t len, int priority, std::string_view op)-> bool {
+		assert(len == op.size());
+		if (s.size() >= op.size() && std::equal(op.begin(), op.end(), s.begin())) {
+			*op_out = Operator(op, priority);
+			size_t m = op.size();
+			s.remove_prefix(m);
+			return true;
+		}
+		return false;
+	};
+
+	auto Done = [&](){
+		return s.data() - head;
+	};
+
+	struct OpItem {
+		int priority;
+		std::string_view op;
+	};
+	static OpItem items[]
+			= {
+		{  1, op_assign },
+		{  2, op_eq     },
+		{  2, op_ge     },
+		{  2, op_gt     },
+		{  2, op_le     },
+		{  2, op_lt     },
+		{  2, op_ne     },
+		{  3, op_add    },
+		{  3, op_sub    },
+		{  4, op_div    },
+		{  4, op_mul    },
+	};
+	static bool initialized = false;
+	if (!initialized) {
+		initialized = true;
+		// must be sorted by length descending to avoid ambiguity
+		std::sort(std::begin(items), std::end(items), [](OpItem const &a, OpItem const &b){
+			if (a.op.size() != b.op.size()) {
+				return a.op.size() > b.op.size();
+			}
+			return false;
+		});
+	}
+
+	for (auto const &item : items) {
+		if (Match(item.op.size(), item.priority, item.op)) {
+			return Done();
+		}
+	}
+
+	return 0;
+}
+
+int parse_formula(Context *cx, std::string_view s, int current_priority, Statement *st)
+{
+	char const *head = s.data();
+	int spaces = parse_space(cx, s);
+	if (cx->has_error()) return 0;
+	s.remove_prefix(spaces);
+	auto location = cx->location;
+	if (current_priority != 0) {
+		Variant var;
+		int n = parse_factor(cx, s, &var);
+		if (cx->has_error()) {
+			return 0;
+		}
+		s.remove_prefix(n);
+		st->instructions.emplace_back(Operator(op_add, 3), var, location);
+	}
+	Operator op(op_add, 1);
+	while (1) {
+		if (current_priority != 0) {
+			int n = parse_binary_operator(cx, s, &op);
+			location = cx->location;
+			if (cx->has_error()) {
+				return 0;
+			}
+			if (n == 0) break;
+			if (current_priority > op.priority()) break;
+			s.remove_prefix(n);
+		}
+		{
+			std::shared_ptr<Statement> operand = std::make_shared<Statement>();
+			int n = parse_formula(cx, s, op.priority() + 1, operand.get());
+			if (cx->has_error()) {
+				return 0;
+			}
+			if (n == 0) return 0;
+			s.remove_prefix(n);
+			current_priority = op.priority();
+			st->instructions.emplace_back(op, Variant(operand), location);
+		}
+	}
+
+	{
+		int n = parse_space(cx, s);
+		if (cx->has_error()) return 0;
+		s.remove_prefix(n);
+	}
+
+	{
+		size_t i = st->instructions.size();
+		while (i > 0) {
+			i--;
+			if (st->instructions[i].op == op_add) {
+				Variant const &operand = st->instructions[i].operand;
+				if (std::shared_ptr<Statement> const *p = std::get_if<std::shared_ptr<Statement>>(&operand.value)) {
+					if (p->get()->instructions.empty()) {
+						st->instructions.erase(st->instructions.begin() + i);
+					} else if (p->get()->instructions.size() == 1 && p->get()->instructions.front().op == op_add) {
+						Variant operand2 = std::move(p->get()->instructions.front().operand);
+						st->instructions[i].operand = std::move(operand2);
+					}
+				}
+			}
+		}
+	}
+
+	return s.data() - head;
+}
+
+int parse_statement(Context *cx, std::string_view s, Statement *st)
+{
+	char const *head = s.data();
+	int n;
+	n = parse_space(cx, s);
+	if (cx->has_error()) return 0;
+	s.remove_prefix(n);
+	if (s.empty()) return 0;
+
+	auto location = cx->location;
+	std::string_view sym;
+	n = parse_symbol(cx, s, &sym);
+	if (n > 0 && sym == kw_return) {
+		if (!cx->parsing_function) {
+			cx->push_error("Return outside function");
+			return 0;
+		}
+		s.remove_prefix(n);
+		Variant value;
+		if (cx->parsing_function->return_type) {
+			if (accept_next_char(cx, &s, ';')) {
+				cx->push_error("Expected return value in " + cx->parsing_function->symbol);
+				return 0;
+			}
+			auto expression = std::make_shared<Statement>();
+			n = parse_formula(cx, s, 0, expression.get());
+			if (cx->has_error()) return 0;
+			s.remove_prefix(n);
+			value = expression;
+		}
+		if (!accept_next_char(cx, &s, ';')) {
+			cx->push_error(cx->parsing_function->return_type ?
+							   "Expected ';' after return value" : "Expected ';' after return in void function");
+			return 0;
+		}
+		st->instructions.emplace_back(Operator(kw_return, 0), value, location);
+		if (cx->parsing_function->return_type) {
+			st->instructions.back().control_flow = *cx->parsing_function->return_type;
+		}
+		return s.data() - head;
+	}
+	if (n > 0 && sym == kw_func) {
+		cx->push_error("Functions can only be defined at top level");
+		return 0;
+	}
+	if (n > 0 && sym == kw_if) {
+		s.remove_prefix(n);
+		if (!accept_next_char(cx, &s, '(')) {
+			cx->push_error("Expected '(' after 'if'");
+			return 0;
+		}
+		std::shared_ptr<Statement> st_cond = std::make_shared<Statement>();
+		n = parse_formula(cx, s, 0, st_cond.get());
+		if (cx->has_error()) return 0;
+		s.remove_prefix(n);
+		if (!accept_next_char(cx, &s, ')')) {
+			cx->push_error("Expected ')' after condition");
+			return 0;
+		}
+
+		std::shared_ptr<Block> bl_then = require_block(cx, &s);
+		if (cx->has_error()) return 0;
+		assert(bl_then);
+
+		n = parse_symbol(cx, s, &sym);
+		if (n > 0 && sym == kw_else) {
+			s.remove_prefix(n);
+
+			std::shared_ptr<Block> bl_else = require_block(cx, &s);
+			if (cx->has_error()) return 0;
+			assert(bl_else);
+
+			std::shared_ptr<ControlFlowIf> cf_if = std::make_shared<ControlFlowIf>();
+			cf_if->then_block = bl_then;
+			cf_if->else_block = bl_else;
+			Variant cond_var = st_cond;
+			st->instructions.emplace_back(Operator(kw_if, 0), cond_var, location);
+			st->instructions.back().control_flow = cf_if;
+			return s.data() - head;
+		} else { // Only 'if' without 'else'
+			std::shared_ptr<ControlFlowIf> cf_if = std::make_shared<ControlFlowIf>();
+			cf_if->then_block = bl_then;
+			Variant cond_var = st_cond;
+			st->instructions.emplace_back(Operator(kw_if, 0), cond_var, location);
+			st->instructions.back().control_flow = cf_if;
+			return s.data() - head;
+		}
+	} else if (n > 0 && sym == kw_while) {
+		s.remove_prefix(n);
+
+		if (!accept_next_char(cx, &s, '(')) {
+			cx->push_error("Expected '(' after 'while'");
+			return 0;
+		}
+
+		Statement st_cond;
+		n = parse_formula(cx, s, 0, &st_cond);
+		if (cx->has_error()) return 0;
+		s.remove_prefix(n);
+
+		if (!accept_next_char(cx, &s, ')')) {
+			cx->push_error("Expected ')' after 'while' condition");
+			return 0;
+		}
+
+		std::shared_ptr<Block> block = require_block(cx, &s);
+		if (cx->has_error()) return 0;
+		assert(block);
+
+		std::shared_ptr<ControlFlowWhile> cf_while = std::make_shared<ControlFlowWhile>();
+		cf_while->cond_expr = std::make_shared<Block>(st_cond);
+		cf_while->body_block = block;
+		st->instructions.emplace_back(Operator(kw_while, 0), Variant{}, location);
+		st->instructions.back().control_flow = cf_while;
+		return s.data() - head;
+	} else if (n > 0 && sym == kw_do) {
+		s.remove_prefix(n);
+
+		std::shared_ptr<Block> block = require_block(cx, &s);
+		if (cx->has_error()) return 0;
+		assert(block);
+
+		n = parse_symbol(cx, s, &sym);
+		if (n > 0 && sym == kw_while) {
+			s.remove_prefix(n);
+			if (!accept_next_char(cx, &s, '(')) {
+				cx->push_error("Expected '(' after 'while'");
+				return 0;
+			}
+
+			Statement st_cond;
+			n = parse_formula(cx, s, 0, &st_cond);
+			if (cx->has_error()) return 0;
+			s.remove_prefix(n);
+
+			if (!accept_next_char(cx, &s, ')')) {
+				cx->push_error("Expected ')' after 'while' condition");
+				return 0;
+			}
+
+			if (!accept_next_char(cx, &s, ';')) {
+				cx->push_error("Expected ';' after 'do-while' statement");
+				return 0;
+			}
+
+			std::shared_ptr<ControlFlowDoWhile> cf_dowhile = std::make_shared<ControlFlowDoWhile>();
+			cf_dowhile->body_block = block;
+			cf_dowhile->cond_expr = std::make_shared<Block>(st_cond);
+			st->instructions.emplace_back(Operator(kw_do, 0), Variant{}, location);
+			st->instructions.back().control_flow = cf_dowhile;
+			return s.data() - head;
+		} else {
+			cx->push_error("Expected 'while' after 'do' block");
+			return 0;
+		}
+	} else if (n > 0 && sym == kw_for) {
+		s.remove_prefix(n);
+
+		if (!accept_next_char(cx, &s, '(')) {
+			cx->push_error("Expected '(' after 'for'");
+			return 0;
+		}
+
+		Statement st_init;
+		n = parse_formula(cx, s, 0, &st_init);
+		if (cx->has_error()) return 0;
+		s.remove_prefix(n);
+
+		if (!accept_next_char(cx, &s, ';')) {
+			cx->push_error("Expected ';' after 'for' initialization");
+			return 0;
+		}
+
+		Statement st_cond;
+		n = parse_formula(cx, s, 0, &st_cond);
+		if (cx->has_error()) return 0;
+		s.remove_prefix(n);
+
+		if (!accept_next_char(cx, &s, ';')) {
+			cx->push_error("Expected ';' after 'for' condition");
+			return 0;
+		}
+
+		Statement st_update;
+		n = parse_formula(cx, s, 0, &st_update);
+		if (cx->has_error()) return 0;
+		s.remove_prefix(n);
+
+		if (!accept_next_char(cx, &s, ')')) {
+			cx->push_error("Expected ')' after 'for' update");
+			return 0;
+		}
+
+		std::shared_ptr<Block> block = require_block(cx, &s);
+		if (cx->has_error()) return 0;
+		assert(block);
+
+		std::shared_ptr<ControlFlowFor> cf_for = std::make_shared<ControlFlowFor>();
+		cf_for->init_expr = std::make_shared<Block>(st_init);
+		cf_for->cond_expr = std::make_shared<Block>(st_cond);
+		cf_for->update_expr = std::make_shared<Block>(st_update);
+		cf_for->body_block = block;
+		st->instructions.emplace_back(Operator(kw_for, 0), Variant{}, location);
+		st->instructions.back().control_flow = cf_for;
+		return s.data() - head;
+	} else if (n > 0 && sym == kw_break) {
+		s.remove_prefix(n);
+
+		st->instructions.emplace_back(Operator(kw_break, 0), Variant{}, location);
+
+		(void)accept_next_char(cx, &s, ';');
+		return s.data() - head;
+	} else if (n > 0 && is_type_name(sym)) {
+		s.remove_prefix(n);
+		do {
+			std::string_view name;
+			n = parse_symbol(cx, s, &name);
+			if (cx->has_error()) return 0;
+			if (n == 0) {
+				cx->push_error("Expected symbol after type declaration");
+				return 0;
+			}
+			if (is_reserved_name(name)) {
+				cx->push_error("Reserved variable name: " + std::string(name));
+				return 0;
+			}
+			s.remove_prefix(n);
+
+			auto def = std::make_shared<Define>(name);
+			Variant initial;
+			if (sym == kw_f64) {
+				def->type = VariableType::F64;
+				initial = 0.0;
+			} else if (sym == kw_i64) {
+				def->type = VariableType::I64;
+				initial = int64_t{0};
+			} else if (sym == kw_string) {
+				def->type = VariableType::String;
+				initial = std::string();
+			} else if (sym == kw_strview) {
+				def->type = VariableType::StringView;
+				initial = std::string();
+			}
+
+			if (accept_next_char(cx, &s, '=')) {
+				auto expr = std::make_shared<Statement>();
+				n = parse_formula(cx, s, 1, expr.get());
+				if (cx->has_error()) return 0;
+				if (n == 0) {
+					cx->push_error("Expected expression after '='");
+					return 0;
+				}
+				s.remove_prefix(n);
+
+				initial = expr;
+			}
+
+			def->value = std::make_shared<Variant>(std::move(initial));
+			st->instructions.emplace_back(Operator(op_define, 0), def, location);
+		} while (accept_next_char(cx, &s, ','));
+		if (!accept_next_char(cx, &s, ';')) {
+			cx->push_error("Expected ';' after variable declaration");
+			return 0;
+		}
+		return s.data() - head;
+	}
+
+	n = parse_formula(cx, s, 0, st);
+	if (cx->has_error()) return 0;
+	if (st->instructions.size() == 1 && st->instructions.front().op == op_add) {
+		auto &operand = st->instructions.front().operand;
+		if (auto call = std::get_if<std::shared_ptr<CallFunction>>(&operand.value)) {
+			(*call)->standalone = true;
+		}
+	}
+	s.remove_prefix(n);
+
+	(void)accept_next_char(cx, &s, ';');
+
+	return s.data() - head;
+}
+
+int parse_block_with_brace(Context *cx, std::string_view s, Block *block)
+{
+	*block = {};
+	char const *head = s.data();
+
+	if (!accept_next_char(cx, &s, '{')) return 0;
+
+
+	while (!accept_next_char(cx, &s, '}')) {
+		Statement st;
+		int n = parse_statement(cx, s, &st);
+		if (cx->has_error()) return 0;
+		if (n == 0) {
+			cx->push_error("Expected '}' to close block");
+			return 0;
+		}
+		s.remove_prefix(n);
+		block->statements.push_back(std::move(st));
+	}
+
+	return s.data() - head;
+}
+
+int parse_block(Context *cx, std::string_view s, Block *block)
+{
+	*block = {};
+	char const *head = s.data();
+
+	int n = parse_block_with_brace(cx, s, block);
+	if (cx->has_error()) return 0;
+	if (n > 0) return n;
+
+	Statement st;
+	n = parse_statement(cx, s, &st);
+	if (cx->has_error()) return 0;
+	if (n == 0) {
+		cx->push_error("Expected statement or block");
+		return 0;
+	}
+	s.remove_prefix(n);
+	block->statements.push_back(std::move(st));
+
+	return s.data() - head;
+}
+
+std::shared_ptr<Block> require_block(Context *cx, std::string_view *s)
+{
+	std::shared_ptr<Block> block = std::make_shared<Block>();
+	int n = parse_block(cx, *s, block.get());
+	if (cx->has_error()) return {};
+	if (n == 0) {
+		cx->push_error("Expected block");
+		return {};
+	}
+	s->remove_prefix(n);
+	return block;
+}
+
+Variant rvalue(Context *cx, const Variant &v)
+{
+	if (auto p = std::get_if<std::shared_ptr<Statement>>(&v.value)) {
+		Variant ret;
+		if (eval2(cx, *p->get(), &ret) == Error) return {};
+		return rvalue(cx, ret);
+	}
+	auto symbol = std::get_if<Symbol>(&v.value);
+	Variant result = symbol ? cx->get_variable(symbol->name) : v;
+	if (!result.validate_text(cx)) return {};
+	return result;
+}
+
+bool boolean_cast(Context *cx, const Variant &v)
+{
+	Variant right = rvalue(cx, v);
+	if (right.is_i64()) {
+		return right.to_i64(cx) != 0;
+	} else if (right.is_f64()) {
+		return right.to_f64(cx) != 0.0;
+	} else if (right.is_string() || right.is_strview()) {
+		return !right.to_strview().bytes()->empty();
+	} else if (right.is_monostate()) {
+		return false;
+	} else {
+		cx->push_error("Invalid condition type");
+	}
+	return false;
+}
+
+std::optional<Variant> convert_value(Context *cx, VariableType type, const Variant &value)
+{
+	if (!value.validate_text(cx)) return std::nullopt;
+	Variant result;
+	if (type == VariableType::F64) {
+		result = value.to_f64(cx);
+	} else if (type == VariableType::I64) {
+		result = value.to_i64(cx);
+	} else if (type == VariableType::String) {
+		result = value.is_string() ? value : Variant(value.to_stdstring());
+	} else if (type == VariableType::StringView) {
+		StringView sv = value.to_strview();
+		if (sv) {
+			result = sv;
+		} else {
+			cx->push_error("Cannot convert to strview: expected string or strview");
+		}
+	} else if (type == VariableType::Auto) {
+		result = value;
+	} else {
+		cx->push_error("Invalid variable type");
+	}
+	if (cx->has_error()) return std::nullopt;
+	return result;
+}
+
+EvalStatus eval_body(Context *cx, const Block &body, Variant *result)
+{
+	cx->local_scopes.emplace_back();
+	auto [status, value] = eval(cx, body);
+	cx->local_scopes.pop_back();
+	if (status == Return) *result = std::move(value);
+	return status;
+}
+
+
+
+
+
+EvalStatus call_user_function(Context *cx, const Function &function, const CallFunction &call, Variant *result)
+{
+	if (call.args.size() != function.parameters.size()) {
+		cx->push_error(function.symbol + "() expected " + std::to_string(function.parameters.size()) +
+					   " arguments, got " + std::to_string(call.args.size()));
+		return Error;
+	}
+	if (!function.return_type && !call.standalone) {
+		cx->push_error("Void function used as a value: " + function.symbol);
+		return Error;
+	}
+	if (!function.block) {
+		cx->push_error("Missing function body: " + function.symbol);
+		return Error;
+	}
+	if (cx->call_depth >= cx->max_call_depth) {
+		cx->push_error("Maximum call depth exceeded: " + function.symbol);
+		return Error;
+	}
+
+	Context::Scope parameters;
+	for (size_t i = 0; i < call.args.size(); ++i) {
+		auto const &param = function.parameters[i];
+		auto value = eval_argument(cx, call.args[i]);
+		if (cx->has_error()) return Error;
+		auto converted = convert_value(cx, param.type, value);
+		if (!converted) return Error;
+		parameters.emplace(param.name, std::make_shared<Variable>(Variable{param.type, *converted}));
+	}
+
+	FunctionFrame frame(*cx, call);
+	cx->local_scopes.push_back(std::move(parameters));
+	*result = {};
+	auto [status, value] = eval(cx, *function.block);
+	if (status == Error) return Error;
+	if (function.return_type) {
+		if (status != Return) {
+			cx->location = function.location;
+			cx->push_error("Missing return value in " + function.symbol);
+			return Error;
+		}
+		*result = std::move(value);
+	}
+	return Normal;
+}
+
+EvalStatus eval_loop(Context *cx, const Block &condition, const Block &body, bool run_first, Variant *result, const Block *update)
+{
+	while (true) {
+		if (!run_first) {
+			auto [status, value] = eval(cx, condition);
+			if (status == Error) return Error;
+			bool proceed = boolean_cast(cx, value);
+			if (cx->has_error()) return Error;
+			if (!proceed) return Normal;
+		}
+		run_first = false;
+		++cx->breakable;
+		auto status = eval_body(cx, body, result);
+		--cx->breakable;
+		if (status == Break) return Normal;
+		if (status != Normal) return status;
+		if (update && std::get<0>(eval(cx, *update)) == Error) return Error;
+	}
+}
+
+EvalStatus eval2(Context *cx, const Statement &st, Variant *left)
+{
+	struct RestoreLocation {
+		Context *cx;
+		SourceLocation saved;
+		~RestoreLocation() { cx->location = saved; }
+	} restore{cx, cx->location};
+	for (Statement::Instruction const &f : st.instructions) {
+		cx->location = f.location;
+		if (f.op == kw_return) {
+			if (auto type = std::get_if<VariableType>(&f.control_flow)) {
+				auto value = rvalue(cx, f.operand);
+				if (cx->has_error()) return Error;
+				if (value.is_monostate()) {
+					cx->push_error("Expected a return value");
+					return Error;
+				}
+				auto converted = convert_value(cx, *type, value);
+				if (!converted) return Error;
+				*left = std::move(*converted);
+			}
+			return Return;
+		}
+		if (f.op == kw_if) {
+			auto const &branch = std::get<std::shared_ptr<ControlFlowIf>>(f.control_flow);
+			bool condition = boolean_cast(cx, f.operand);
+			if (cx->has_error()) return Error;
+			auto const &body = condition ? branch->then_block : branch->else_block;
+			if (body) {
+				auto status = eval_body(cx, *body, left);
+				if (status != Normal) return status;
+			}
+			continue;
+		}
+		if (f.op == kw_for) {
+			auto const &loop = std::get<std::shared_ptr<ControlFlowFor>>(f.control_flow);
+			if (loop->init_expr && std::get<0>(eval(cx, *loop->init_expr)) == Error) return Error;
+			return eval_loop(cx, *loop->cond_expr, *loop->body_block, false, left, loop->update_expr.get());
+		}
+		if (f.op == kw_while) {
+			auto const &loop = std::get<std::shared_ptr<ControlFlowWhile>>(f.control_flow);
+			return eval_loop(cx, *loop->cond_expr, *loop->body_block, false, left);
+		}
+		if (f.op == kw_do) {
+			auto const &loop = std::get<std::shared_ptr<ControlFlowDoWhile>>(f.control_flow);
+			return eval_loop(cx, *loop->cond_expr, *loop->body_block, true, left);
+		}
+		if (f.op == kw_break) {
+			// std::shared_ptr<ControlFlowBreak> const &cf_break = *std::get_if<std::shared_ptr<ControlFlowBreak>>(&f.control_flow);
+			if (cx->breakable > 0) {
+				return Break;
+			} else {
+				cx->push_error("Break statement not within a loop");
+				return Error;
+			}
+		}
+		if (f.op == op_define) {
+			auto const &def = std::get<std::shared_ptr<Define>>(f.operand.value);
+			if (cx->current_scope().count(def->name)) {
+				cx->push_error("Variable already declared: " + def->name);
+				return Error;
+			}
+			Variant v = rvalue(cx, *def->value);
+			if (cx->has_error()) return Error;
+			auto converted = convert_value(cx, def->type, v);
+			if (!converted) return Error;
+			cx->current_scope()[def->name] = std::make_shared<Variable>(Variable{def->type, *converted});
+			continue;
+		}
+		Variant right = f.operand;
+		if (std::shared_ptr<Statement> const *p = std::get_if<std::shared_ptr<Statement>>(&right.value)) {
+			auto [stat, val] = eval(cx, *p->get());
+			if (stat == Error) return Error;
+			right = val;
+		} else if (std::shared_ptr<CallFunction> const *p = std::get_if<std::shared_ptr<CallFunction>>(&right.value)) {
+			CallFunction *func = p->get();
+			cx->location = func->location;
+			{
+				auto it = cx->functions.find(func->symbol);
+				if (it != cx->functions.end()) {
+					auto stat = call_user_function(cx, it->second, *func, &right);
+					if (stat == Error) return Error;
+				} else {
+					auto it = builtin_function_map.find(func->symbol);
+					if (it != builtin_function_map.end()) {
+						right = it->second(cx, func->args);
+					} else {
+						cx->push_error("Unknown function: " + func->symbol);
+						return Error;
+					}
+				}
+			}
+		}
+		if (cx->has_error()) {
+			return Error;
+		}
+		if (f.op != op_assign && (!left->is_monostate() || f.op == op_sub)) {
+			*left = rvalue(cx, *left);
+			right = rvalue(cx, right);
+			if (cx->has_error()) return Error;
+		}
+		if (f.op == op_assign) {
+			right = rvalue(cx, right);
+			if (cx->has_error()) return Error;
+			if (Symbol *p = std::get_if<Symbol>(&left->value)) {
+				auto lvalue = p->lvalue.lock();
+				if (!lvalue) {
+					cx->push_error("Undefined variable: " + p->name);
+					return Error;
+				}
+				auto converted = convert_value(cx, lvalue->type, right);
+				if (!converted) return Error;
+				lvalue->value = *converted;
+				*left = lvalue->value;
+			} else {
+				cx->push_error("Left-hand side of assignment must be a variable");
+				return Error;
+			}
+		} else if (left->is_monostate() && f.op == op_add && (right.is_string() || right.is_strview())) {
+			*left = std::move(right);
+		} else if ((left->is_monostate() || left->is_string() || left->is_strview()) && (right.is_string() || right.is_strview())) {
+			// Keep both owners alive until the operation has consumed the views.
+			auto lhs = left->to_strview();
+			auto rhs = right.to_strview();
+			auto x = left->is_monostate() ? std::string_view{} : *lhs.bytes();
+			auto y = *rhs.bytes();
+			if (f.op == op_add) {
+				std::string joined;
+				joined.reserve(x.size() + y.size());
+				joined.append(x).append(y);
+				left->value = std::move(joined);
+			} else if (f.op == op_sub) {
+				cx->push_error("Cannot subtract strings");
+				return Error;
+			} else if (f.op == op_mul) {
+				cx->push_error("Cannot multiply strings");
+				return Error;
+			} else if (f.op == op_div) {
+				left->value = joinpath(x, y);
+			} else if (f.op == op_eq) {
+				left->value = int64_t(x == y);
+			} else if (f.op == op_ne) {
+				left->value = int64_t(x != y);
+			} else if (f.op == op_lt) {
+				left->value = int64_t(x < y);
+			} else if (f.op == op_le) {
+				left->value = int64_t(x <= y);
+			} else if (f.op == op_gt) {
+				left->value = int64_t(x > y);
+			} else if (f.op == op_ge) {
+				left->value = int64_t(x >= y);
+			}
+		} else if ((left->is_monostate() || left->is_i64()) && right.is_i64()) {
+			int64_t x = rvalue(cx, *left).to_i64(cx);
+			int64_t y = rvalue(cx, right).to_i64(cx);
+			int64_t result = 0;
+			if (f.op == op_add) {
+				if (!checked_add(x, y, &result)) {
+					cx->push_error("Integer overflow");
+					return Error;
+				}
+			} else if (f.op == op_sub) {
+				if (!checked_sub(x, y, &result)) {
+					cx->push_error("Integer overflow");
+					return Error;
+				}
+			} else if (f.op == op_mul) {
+				if (!checked_mul(x, y, &result)) {
+					cx->push_error("Integer overflow");
+					return Error;
+				}
+			} else if (f.op == op_div) {
+				if (y == 0) {
+					cx->push_error("Division by zero");
+					return Error;
+				}
+				if (x == std::numeric_limits<int64_t>::min() && y == -1) {
+					cx->push_error("Integer overflow");
+					return Error;
+				}
+				result = x / y;
+			} else if (f.op == op_eq) {
+				result = (x == y) ? 1 : 0;
+			} else if (f.op == op_ne) {
+				result = (x != y) ? 1 : 0;
+			} else if (f.op == op_lt) {
+				result = (x < y) ? 1 : 0;
+			} else if (f.op == op_le) {
+				result = (x <= y) ? 1 : 0;
+			} else if (f.op == op_gt) {
+				result = (x > y) ? 1 : 0;
+			} else if (f.op == op_ge) {
+				result = (x >= y) ? 1 : 0;
+			}
+			left->value = result;
+		} else if ((left->is_monostate() || left->is_f64() || left->is_i64()) && (right.is_f64() || right.is_i64())) {
+			double x = rvalue(cx, *left).to_f64(cx);
+			double y = rvalue(cx, right).to_f64(cx);
+			if (std::isnan(x) || std::isnan(y)) {
+				left->value = std::nan("");
+				break;
+			}
+			if (f.op == op_add) {
+				left->value = x + y;
+			} else if (f.op == op_sub) {
+				left->value = x - y;
+			} else if (f.op == op_mul) {
+				left->value = x * y;
+			} else if (f.op == op_div) {
+				if (y == 0.0) {
+					cx->push_error("Division by zero");
+					return Error;
+				}
+				left->value = x / y;
+			} else if (f.op == op_eq) {
+				left->value = (x == y) ? 1 : 0;
+			} else if (f.op == op_ne) {
+				left->value = (x != y) ? 1 : 0;
+			} else if (f.op == op_lt) {
+				left->value = (x < y) ? 1 : 0;
+			} else if (f.op == op_le) {
+				left->value = (x <= y) ? 1 : 0;
+			} else if (f.op == op_gt) {
+				left->value = (x > y) ? 1 : 0;
+			} else if (f.op == op_ge) {
+				left->value = (x >= y) ? 1 : 0;
+			}
+		} else if (left->is_monostate() && right.is_monostate()) {
+			// nop
+		} else if (right.is_symbol()) {
+			if (Symbol *p = std::get_if<Symbol>(&right.value)) {
+				auto variable = cx->find_variable(p->name);
+				if (variable) {
+					p->lvalue = variable;
+				} else {
+					cx->push_error("Undefined variable: " + p->name);
+					return Error;
+				}
+			}
+			*left = right;
+		} else {
+			cx->push_error("Type mismatch: cannot operate on different types");
+			return Error;
+		}
+	}
+	return Normal;
+}
+
+std::tuple<EvalStatus, Variant> eval(Context *cx, const Block &block)
+{
+	Variant left;
+	for (Statement const &st : block.statements) {
+		left = {};
+		auto status = eval2(cx, st, &left);
+		if (cx->has_error()) return {Error, {}};
+		if (status != Normal) {
+			return {status, left};
+		}
+	}
+	return {Normal, left};
+}
+
+bool parse_parameters(Context *cx, std::string_view &s, std::vector<Parameter> &parameters)
+{
+	if (accept_next_char(cx, &s, ')')) return true;
+	std::unordered_set<std::string> names;
+	do {
+		std::string_view token;
+		int n = parse_symbol(cx, s, &token);
+		auto type = function_value_type(token);
+		if (!type) {
+			cx->push_error(parameters.empty() ? "Expected ')' or parameter type" : "Expected parameter type");
+			return false;
+		}
+		s.remove_prefix(n);
+		std::string_view name;
+		n = parse_symbol(cx, s, &name);
+		if (n == 0) {
+			cx->push_error("Expected parameter name");
+			return false;
+		}
+		if (is_reserved_name(name) || !names.emplace(name).second) {
+			cx->push_error("Reserved or duplicate parameter name: " + std::string(name));
+			return false;
+		}
+		parameters.push_back({*type, std::string(name)});
+		s.remove_prefix(n);
+	} while (accept_next_char(cx, &s, ','));
+	if (!accept_next_char(cx, &s, ')')) {
+		cx->push_error("Expected ')' after parameters");
+		return false;
+	}
+	return true;
+}
+
+std::optional<Function> parse_function_definition(Context *cx, std::string_view &s)
+{
+	std::string_view type;
+	int n = parse_symbol(cx, s, &type);
+	auto return_type = function_value_type(type);
+	if (!return_type && type != kw_void) {
+		cx->push_error("Expected return type (void, i64, f64, string or strview)");
+		return std::nullopt;
+	}
+	s.remove_prefix(n);
+
+	std::string_view name;
+	n = parse_symbol(cx, s, &name);
+	auto location = cx->location;
+	if (n == 0) {
+		cx->push_error("Expected function name");
+		return std::nullopt;
+	}
+	s.remove_prefix(n);
+	if (!accept_next_char(cx, &s, '(')) {
+		cx->push_error("Expected '(' after function name");
+		return std::nullopt;
+	}
+	auto body = std::make_shared<Block>();
+	Function function{name, body};
+	if (!parse_parameters(cx, s, function.parameters)) return std::nullopt;
+	function.return_type = return_type;
+	cx->parsing_function = &function;
+	n = parse_block_with_brace(cx, s, body.get());
+	cx->parsing_function = nullptr;
+	if (n == 0) {
+		cx->push_error("Expected '{' to start function body");
+		return std::nullopt;
+	}
+	s.remove_prefix(n);
+	function.location = location;
+	return function;
+}
+
+Variant calc(Context *cx, std::string_view s)
+{
+	cx->begin_source(s);
+	int n;
+	Block block;
+	std::unordered_map<std::string, Function> definitions;
+	while (1) {
+		std::string_view token;
+		n = parse_symbol(cx, s, &token);
+		if (n > 0 && token == kw_func) {
+			s.remove_prefix(n);
+			auto function = parse_function_definition(cx, s);
+			if (!function) return {};
+			cx->location = function->location;
+			auto const &name = function->symbol;
+			if (is_reserved_name(name) || builtin_function_map.count(name)) {
+				cx->push_error("Reserved function name: " + name);
+				return {};
+			}
+			if (cx->functions.count(name) || definitions.count(name)) {
+				cx->push_error("Function already defined: " + name);
+				return {};
+			}
+			definitions.emplace(name, std::move(*function));
+		} else {
+			Statement st;
+			n = parse_statement(cx, s, &st);
+			if (cx->has_error()) break;
+			if (n == 0) break;
+			s.remove_prefix(n);
+			block.statements.push_back(std::move(st));
+		}
+
+	}
+	n = parse_space(cx, s);
+	if (cx->has_error()) return {};
+	s.remove_prefix(n);
+	if (!s.empty()) {
+		cx->push_error("Unexpected characters at the end of input");
+		return {};
+	}
+	// Publish definitions only after the whole input parses, before any forward call.
+	cx->functions.merge(definitions);
+	auto [stat, val] = eval(cx, block);
+	return stat == Error ? Variant{} : rvalue(cx, val);
+}
+
+double calc_f64(std::string_view s)
+{
+	Context cx;
+	Variant var = calc(&cx, s);
+	if (cx.has_error()) {
+		fprintf(stderr, "error: %s\n", cx.diagnostic().c_str());
+		return std::nan("");
+	}
+	return var.to_f64(&cx);
+}
+
+std::optional<int64_t> calc_i64(std::string_view s)
+{
+	Context cx;
+	Variant var = calc(&cx, s);
+	if (cx.has_error()) {
+		fprintf(stderr, "error: %s\n", cx.diagnostic().c_str());
+		return std::nullopt;
+	}
+	int64_t value = var.to_i64(&cx);
+	if (cx.has_error()) {
+		fprintf(stderr, "error: %s\n", cx.diagnostic().c_str());
+		return std::nullopt;
+	}
+	return value;
+}
+
+std::string calc_string(std::string_view s)
+{
+	Context cx;
+	Variant var = calc(&cx, s);
+	if (cx.has_error()) {
+		fprintf(stderr, "error: %s\n", cx.diagnostic().c_str());
+		return {};
+	}
+	return var.to_stdstring();
+}
+
+} // namespace theelang
