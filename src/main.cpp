@@ -985,15 +985,23 @@ Variant lib_std_slice(Context *cx, std::vector<Statement> const &args)
 		cx->push_error("First argument of slice must be a string or strview");
 		return {};
 	}
-	Variant arg1 = eval_argument(cx, args[1]);
-	if (cx->has_error()) return {};
-	int64_t start = arg1.to_i64(cx);
-	if (cx->has_error()) return {};
-	Variant arg2 = eval_argument(cx, args[2]);
-	if (cx->has_error()) return {};
-	int64_t stop = arg2.to_i64(cx);
-	if (cx->has_error()) return {};
-	return s->slice(start, stop);
+	const size_t length = s->bytes()->size();
+	size_t indices[2];
+	for (size_t i = 1; i <= 2; ++i) {
+		auto arg = eval_argument(cx, args[i]);
+		if (cx->has_error()) return {};
+		if (!arg.is_i64()) {
+			cx->push_error("slice index must be i64");
+			return {};
+		}
+		auto index = std::get<int64_t>(arg.value);
+		if (index < 0) {
+			cx->push_error("slice index must be non-negative");
+			return {};
+		}
+		indices[i - 1] = std::min<uint64_t>(index, length);
+	}
+	return s->slice(indices[0], indices[1]);
 }
 
 Variant lib_std_print(Context *cx, std::vector<Statement> const &args)
@@ -2505,6 +2513,38 @@ TEST(Calc, NestedSliceSharesStorage)
 	EXPECT_EQ(path.to_stdstring(), "bcde/cd");
 	calc(&cx, "-w");
 	EXPECT_EQ(cx.what_error(), "Cannot subtract strings");
+}
+
+TEST(Calc, SliceByteRanges)
+{
+	for (auto [code, expected] : std::vector<std::pair<std::string, std::string>>{
+		{R"(slice("abc",0,3))", "abc"}, {R"(slice("abc",1,2))", "b"},
+		{R"(slice("abc",1,99))", "bc"}, {R"(slice("abc",0,0))", ""},
+		{R"(slice("abc",3,3))", ""}, {R"(slice("abc",4,7))", ""},
+		{R"(slice("abc",2,1))", ""}, {R"(slice("",0,1))", ""},
+		{R"(slice("abc",0,9223372036854775807))", "abc"},
+		{R"(slice("AあB",1,4))", "あ"}, {R"(slice("AあB",1,2))", std::string("あ", 1)},
+		{R"(slice("a\u0000b",1,3))", std::string("\0b", 2)}}) {
+		SCOPED_TRACE(code);
+		Context cx;
+		auto result = calc(&cx, code);
+		ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+		ASSERT_TRUE(result.is_strview());
+		EXPECT_EQ(result.to_stdstring(), expected);
+	}
+}
+
+TEST(Calc, SliceInvalidIndices)
+{
+	for (std::string index : {"-1", "minimum", "1.9", "\"2\"", "NaN", "Infinity", "view"}) {
+		for (auto args : {index + ",2", "0," + index}) {
+			Context cx;
+			cx.set_variable("minimum", INT64_MIN);
+			cx.set_variable("view", StringView(String("2")));
+			calc(&cx, "slice(\"abc\"," + args + ")");
+			EXPECT_NE(cx.what_error().find("slice"), std::string::npos) << args << cx.diagnostic();
+		}
+	}
 }
 
 TEST(Calc, TypeErrors)
