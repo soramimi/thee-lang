@@ -2656,6 +2656,55 @@ TEST(Calc, StrviewNumbers)
 	EXPECT_EQ(bad.what_error(), "Integer overflow");
 }
 
+TEST(Calc, StrviewOperators)
+{
+	for (std::string a : {R"("abc")", R"(slice("zabcz",1,4))"}) {
+		for (std::string b : {R"("def")", R"(slice("adefa",1,4))"}) {
+			SCOPED_TRACE(a + ", " + b);
+			EXPECT_EQ(calc_string(a + "+" + b), "abcdef");
+			EXPECT_EQ(calc_string(a + "/" + b), "abc/def");
+			for (std::string op : {"==", "!=", "<", "<=", ">", ">="}) {
+				SCOPED_TRACE(op);
+				EXPECT_EQ(calc_i64(a + op + b), int(op == "!=" || op == "<" || op == "<="));
+				EXPECT_EQ(calc_i64(b + op + a), int(op == "!=" || op == ">" || op == ">="));
+				EXPECT_EQ(calc_i64(a + op + a), int(op == "==" || op == "<=" || op == ">="));
+			}
+		}
+	}
+}
+
+TEST(Calc, StrviewFormatting)
+{
+	for (std::string fn : {"printf", "eprintf", "sprintf"}) {
+		for (bool fail : {false, true}) {
+			SCOPED_TRACE(fn);
+			Context cx;
+			std::string code = R"(auto form = slice("x[%s]y",1,5); auto v = slice("zabcz",1,4); )";
+			code += fn + (fail ? "(form,v,1/0);" : "(form,v);");
+			testing::internal::CaptureStdout();
+			testing::internal::CaptureStderr();
+			auto result = calc(&cx, code);
+			auto err = testing::internal::GetCapturedStderr();
+			auto out = testing::internal::GetCapturedStdout();
+			EXPECT_EQ(out, !fail && fn == "printf" ? "[abc]" : "");
+			EXPECT_EQ(err, !fail && fn == "eprintf" ? "[abc]" : "");
+			if (fail) {
+				EXPECT_EQ(cx.what_error(), "Division by zero");
+				EXPECT_TRUE(result.is_monostate());
+			} else {
+				ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+				if (fn == "sprintf") {
+					EXPECT_TRUE(result.is_string());
+					EXPECT_EQ(result.to_stdstring(), "[abc]");
+				} else {
+					EXPECT_TRUE(result.is_i64());
+					EXPECT_EQ(result.to_i64(&cx), 5);
+				}
+			}
+		}
+	}
+}
+
 TEST(Calc, TypeErrors)
 {
 	{ Context cx; calc(&cx, R"--("a" + 1)--"); EXPECT_TRUE(cx.has_error()); }
@@ -3894,23 +3943,25 @@ TEST(Calc, ReturnConversionDiagnostic)
 	EXPECT_EQ(cx.diagnostic(), "2:3: Unexpected characters after integer\n  bad called at 4:1");
 }
 
-void debug1()
+TEST(Calc, SliceExample)
 {
 	Context cx;
+	testing::internal::CaptureStdout();
 	Variant v = calc(&cx, R"--(
 string s = "Hello, world";
 strview v = s;
 string t = slice(v, 2, 10);
 printf("%s\n", slice(t, 1, 7));
 )--");
+	auto output = testing::internal::GetCapturedStdout();
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	EXPECT_EQ(cx.get_variable("t").to_stdstring(), "llo, wor");
+	EXPECT_EQ(output, "lo, wo\n");
+	EXPECT_EQ(v.to_i64(&cx), 7);
 }
 
 int main(int argc, char **argv)
 {
-	if (1) {
-		debug1();
-	}
-
 	::testing::InitGoogleTest(&argc, argv);
 	return RUN_ALL_TESTS();
 }
