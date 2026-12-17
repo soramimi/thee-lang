@@ -107,10 +107,10 @@ public:
 
 class String {
 public:
-	std::shared_ptr<std::string> string_;
+	std::shared_ptr<const std::string> string_;
 	String() = default;
 	String(std::string const &s)
-		: string_(std::make_shared<std::string>(s))
+		: string_(std::make_shared<const std::string>(s))
 	{
 	}
 	size_t size() const
@@ -132,84 +132,35 @@ public:
 };
 
 class StringView {
-public:
-	std::weak_ptr<std::string> string_;
+	std::shared_ptr<const std::string> string_;
 	size_t offset_ = 0;
 	size_t length_ = 0;
+public:
 	StringView() = default;
-	StringView(std::shared_ptr<std::string> s, size_t off, size_t len)
-		: string_(s)
-		, offset_(off)
-		, length_(len)
+	StringView(std::shared_ptr<const std::string> s, size_t off, size_t len)
+		: string_(std::move(s)), offset_(off), length_(len)
 	{
+		if (!*this) string_.reset();
 	}
 	StringView(String const &s)
-		: string_(s.string_)
-		, offset_(0)
-		, length_(s.size())
+		: StringView(s.string_, 0, s.size())
 	{
 	}
-	String to_string() const
+	explicit operator bool() const
 	{
-		auto s = string_.lock();
-		if (!s) return {};
-		std::string_view v(s->data() + offset_, length_);
-		return String(std::string{v});
+		return string_ && offset_ <= string_->size() && length_ <= string_->size() - offset_;
 	}
-	operator bool () const
+	std::optional<std::string_view> bytes() const
 	{
-		return !string_.expired();
-	}
-};
-
-class StringViewLocker {
-public:
-	std::shared_ptr<std::string> string_;
-	std::string_view view_;
-	StringViewLocker() = default;
-	StringViewLocker(StringView const &s)
-	{
-		string_ = s.string_.lock();
-		if (string_) {
-			view_ = std::string_view(string_->data() + s.offset_, s.length_);
-		}
-	}
-	size_t size() const
-	{
-		return view_.size();
-	}
-	bool empty() const
-	{
-		return view_.empty();
-	}
-	void remove_prefix(size_t n)
-	{
-		if (n > view_.size()) n = view_.size();
-		view_.remove_prefix(n);
-	}
-	void remove_suffix(size_t n)
-	{
-		if (n > view_.size()) n = view_.size();
-		view_.remove_suffix(n);
-	}
-	StringView view() const
-	{
-		if (string_) {
-			return StringView(string_, view_.data() - string_->data(), view_.size());
-		}
-		return {};
+		if (!*this) return std::nullopt;
+		return std::string_view(*string_).substr(offset_, length_);
 	}
 	StringView slice(size_t start, size_t stop) const
 	{
-		std::string_view newview = view_;
-		if (start > newview.size()) start = newview.size();
-		if (stop > newview.size()) stop = newview.size();
-		if (start > stop) start = stop;
-		return StringView(string_, newview.data() - string_->data() + start, stop - start);
-	}
-	operator std::string_view () const
-	{
-		return view_;
+		if (!*this) return {};
+		stop = std::min(stop, length_);
+		start = std::min(start, stop);
+		return StringView(string_, offset_ + start, stop - start);
 	}
 };
 
@@ -251,6 +202,7 @@ public:
 	{
 		return std::holds_alternative<Symbol>(value);
 	}
+	bool validate_text(Context *cx) const;
 	std::string to_stdstring() const;
 	StringView to_strview() const;
 	double to_f64(Context *cx) const;
@@ -359,17 +311,19 @@ public:
 	std::unordered_map<std::string, Function> functions;
 };
 
+bool Variant::validate_text(Context *cx) const
+{
+	if ((is_string() || is_strview()) && !to_strview()) {
+		cx->push_error("Invalid strview");
+		return false;
+	}
+	return true;
+}
+
 std::string Variant::to_stdstring() const
 {
-	if (is_string()) {
-		String const &s = std::get<String>(value);
-		assert(s.string_);
-		return *s.string_;
-	}
-	if (is_strview()) {
-		StringView const &s = std::get<StringView>(value);
-		assert(s);
-		return s.to_string().to_stdstring();
+	if (is_string() || is_strview()) {
+		return std::string(to_strview().bytes().value());
 	}
 	if (is_f64()) {
 		std::string out(50, '\0');
@@ -400,7 +354,6 @@ StringView Variant::to_strview() const
 {
 	if (is_string()) {
 		String const &s = std::get<String>(value);
-		assert(s.string_);
 		return StringView(s);
 	}
 	if (is_strview()) {
@@ -965,24 +918,8 @@ std::optional<StringView> require_strview_argument(Context *cx, Statement const 
 {
 	Variant arg = eval_argument(cx, st);
 	if (cx->has_error()) return {};
-	if (arg.is_string()) {
-		return std::get<String>(arg.value);
-	} else if (arg.is_strview()) {
-		return std::get<StringView>(arg.value);
-	}
-	return std::nullopt;
-}
-
-std::optional<String> require_string_argument(Context *cx, Statement const &st)
-{
-	Variant arg = eval_argument(cx, st);
-	if (cx->has_error()) return {};
-	if (arg.is_string()) {
-		return std::get<String>(arg.value);
-	} else if (arg.is_strview()) {
-		return std::get<StringView>(arg.value).to_string();
-	}
-	return std::nullopt;
+	if (!arg.is_string() && !arg.is_strview()) return std::nullopt;
+	return arg.to_strview();
 }
 
 Variant lib_math_sqrt(Context *cx, std::vector<Statement> const &args)
@@ -1048,7 +985,6 @@ Variant lib_std_slice(Context *cx, std::vector<Statement> const &args)
 		cx->push_error("First argument of slice must be a string or strview");
 		return {};
 	}
-	StringView sv = *s;
 	Variant arg1 = eval_argument(cx, args[1]);
 	if (cx->has_error()) return {};
 	int64_t start = arg1.to_i64(cx);
@@ -1057,10 +993,7 @@ Variant lib_std_slice(Context *cx, std::vector<Statement> const &args)
 	if (cx->has_error()) return {};
 	int64_t stop = arg2.to_i64(cx);
 	if (cx->has_error()) return {};
-	
-	StringViewLocker svl(sv);
-	sv = svl.slice(start, stop);
-	return sv;
+	return s->slice(start, stop);
 }
 
 Variant lib_std_print(Context *cx, std::vector<Statement> const &args)
@@ -1093,23 +1026,22 @@ Variant lib_std_eprintln(Context *cx, std::vector<Statement> const &args)
 
 static std::string printf_(Context *cx, std::vector<Statement> const &args)
 {
-	String str;
-	
-	if (args.size() > 0) {
-		auto s = require_string_argument(cx, args[0]);
-		if (!s) {
-			cx->push_error("First argument of printf must be a string");
-			return {};
-		}
-		if (cx->has_error()) return {};
-		str = *s;
-	} else {
+	if (args.empty()) {
 		cx->push_error("printf() requires at least one argument");
 		return {};
 	}
-	assert(str);
-	
-	std::string s{str.to_stdstring()};
+	auto format = require_strview_argument(cx, args[0]);
+	if (cx->has_error()) return {};
+	if (!format) {
+		cx->push_error("First argument of printf must be a string");
+		return {};
+	}
+		auto bytes = format->bytes();
+	if (!bytes) {
+		cx->push_error("Invalid strview");
+		return {};
+	}
+	std::string s(*bytes);
 	fmt f(s);
 	for (size_t i = 1; i < args.size(); i++) {
 		Variant arg = eval_argument(cx, args[i]);
@@ -1822,14 +1754,15 @@ EvalStatus eval2(Context *cx, Statement const &st, Variant *left);
 
 Variant rvalue(Context *cx, Variant const &v)
 {
-	if (Symbol const *p = std::get_if<Symbol>(&v.value)) {
-		return cx->get_variable(p->name);
-	} else if (std::shared_ptr<Statement> const *p = std::get_if<std::shared_ptr<Statement>>(&v.value)) {
+	if (auto p = std::get_if<std::shared_ptr<Statement>>(&v.value)) {
 		Variant ret;
 		if (eval2(cx, *p->get(), &ret) == Error) return {};
 		return rvalue(cx, ret);
 	}
-	return v;
+	auto symbol = std::get_if<Symbol>(&v.value);
+	Variant result = symbol ? cx->get_variable(symbol->name) : v;
+	if (!result.validate_text(cx)) return {};
+	return result;
 }
 
 bool boolean_cast(Context *cx, Variant const &v)
@@ -1851,6 +1784,7 @@ bool boolean_cast(Context *cx, Variant const &v)
 
 static std::optional<Variant> convert_value(Context *cx, VariableType type, Variant const &value)
 {
+	if (!value.validate_text(cx)) return std::nullopt;
 	Variant result;
 	if (type == VariableType::F64) {
 		result = value.to_f64(cx);
@@ -1863,7 +1797,7 @@ static std::optional<Variant> convert_value(Context *cx, VariableType type, Vari
 		if (sv) {
 			result = sv;
 		} else {
-			cx->push_error("Cannot convert to string_view: temporary value");
+			cx->push_error("Cannot convert to strview: expected string or strview");
 		}
 	} else if (type == VariableType::Auto) {
 		result = value;
@@ -2072,9 +2006,11 @@ EvalStatus eval2(Context *cx, Statement const &st, Variant *left)
 		if (f.op != op_assign && (!left->is_monostate() || f.op == op_sub)) {
 			*left = rvalue(cx, *left);
 			right = rvalue(cx, right);
+			if (cx->has_error()) return Error;
 		}
 		if (f.op == op_assign) {
 			right = rvalue(cx, right);
+			if (cx->has_error()) return Error;
 			if (Symbol *p = std::get_if<Symbol>(&left->value)) {
 				auto lvalue = p->lvalue.lock();
 				if (!lvalue) {
@@ -2089,9 +2025,11 @@ EvalStatus eval2(Context *cx, Statement const &st, Variant *left)
 				cx->push_error("Left-hand side of assignment must be a variable");
 				return Error;
 			}
+		} else if (left->is_monostate() && f.op == op_add && (right.is_string() || right.is_strview())) {
+			*left = std::move(right);
 		} else if ((left->is_monostate() || left->is_string() || left->is_strview()) && (right.is_string() || right.is_strview())) {
-			std::string x = rvalue(cx, *left).to_stdstring();
-			std::string y = rvalue(cx, right).to_stdstring();
+			std::string x = left->to_stdstring();
+			std::string y = right.to_stdstring();
 			if (f.op == op_add) {
 				left->value = x + y;
 			} else if (f.op == op_sub) {
@@ -2451,6 +2389,122 @@ TEST(Calc, String)
 	EXPECT_EQ(calc_string(R"--("/etc" / "foo")--"), "/etc/foo");
 	EXPECT_EQ(calc_string(R"--("/etc" / "foo" / "bar")--"), "/etc/foo/bar");
 	EXPECT_EQ(calc_string(R"--("//abc//" / "//def//")--"), "//abc/def//");
+}
+
+TEST(Calc, StrviewLifetime)
+{
+	Variant result;
+	{
+		Context cx;
+		result = calc(&cx, R"(slice("abc", 0, 2))");
+		ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+		ASSERT_TRUE(result.is_strview());
+		calc(&cx, std::string(R"(strview v = "abc"; string s = "abc"; strview w = s;)"));
+		ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+		testing::internal::CaptureStdout();
+		calc(&cx, R"(s = "xyz"; println(v); println(w);)");
+		auto output = testing::internal::GetCapturedStdout();
+		ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+		EXPECT_EQ(output, "abc\nabc\n");
+	}
+	EXPECT_EQ(result.to_stdstring(), "ab");
+}
+
+TEST(Calc, StrviewFunctionLifetime)
+{
+	Context cx;
+	testing::internal::CaptureStdout();
+	Variant result = calc(&cx, R"(
+		func void show(strview v) { println(v); }
+		func strview get() { string s = "abc"; return s; }
+		show("abc"); println(get()); get();
+	)");
+	auto output = testing::internal::GetCapturedStdout();
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	EXPECT_EQ(output, "abc\nabc\n");
+	ASSERT_TRUE(result.is_strview());
+	EXPECT_EQ(result.to_stdstring(), "abc");
+}
+
+TEST(Calc, SliceKeepsFirstArgument)
+{
+	Context cx;
+	Variant result = calc(&cx, R"(
+		string s = "abc";
+		func i64 change() { s = "xyz"; return 2; }
+		slice(s, 0, change());
+	)");
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	EXPECT_EQ(cx.get_variable("s").to_stdstring(), "xyz");
+	EXPECT_EQ(result.to_stdstring(), "ab");
+}
+
+TEST(Calc, StrviewBounds)
+{
+	String s("abc");
+	StringView end(s.string_, 3, 0);
+	ASSERT_TRUE(end.bytes());
+	EXPECT_TRUE(end.bytes()->empty());
+	EXPECT_TRUE(end.slice(0, 0));
+	for (auto bad : {StringView(nullptr, 0, 0), StringView(s.string_, 4, 0),
+					 StringView(s.string_, 3, 1), StringView(s.string_, SIZE_MAX, 1),
+					 StringView(s.string_, 1, SIZE_MAX)}) {
+		EXPECT_FALSE(bad.bytes());
+		EXPECT_FALSE(bad.slice(0, 1));
+		Context conversion;
+		EXPECT_FALSE(convert_value(&conversion, VariableType::String, bad));
+		EXPECT_EQ(conversion.what_error(), "Invalid strview");
+		for (auto code : {"slice(bad, println(1), 2)", "println(bad)", "printf(bad)",
+						  "string x = bad;", R"("a" + bad)", "bad"}) {
+			SCOPED_TRACE(code);
+			Context cx;
+			cx.set_variable("bad", bad);
+			testing::internal::CaptureStdout();
+			calc(&cx, code);
+			auto output = testing::internal::GetCapturedStdout();
+			EXPECT_EQ(cx.what_error(), "Invalid strview");
+			EXPECT_TRUE(output.empty());
+		}
+	}
+	Context cx;
+	auto empty = calc(&cx, R"(slice("abc", 3, 3))");
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	ASSERT_TRUE(empty.is_strview());
+	EXPECT_EQ(empty.to_stdstring(), "");
+}
+
+TEST(Calc, NestedSliceSharesStorage)
+{
+	Context cx;
+	calc(&cx, R"(
+		string s = "abcdef";
+		auto v = slice(s, 1, 5);
+		strview w = slice(v, 1, 3);
+		auto nested = slice(slice(s, 1, 5), 1, 3);
+		auto grouped = (slice((v), 1, 3));
+	)");
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	auto source = cx.get_variable("s").to_strview();
+	ASSERT_TRUE(source.bytes());
+	for (auto name : {"v", "w", "nested", "grouped"}) {
+		SCOPED_TRACE(name);
+		auto value = cx.get_variable(name);
+		ASSERT_TRUE(value.is_strview());
+		auto bytes = value.to_strview().bytes();
+		ASSERT_TRUE(bytes);
+		bool first = std::string_view(name) == "v";
+		EXPECT_EQ(*bytes, first ? "bcde" : "cd");
+		EXPECT_EQ(bytes->data(), source.bytes()->data() + (first ? 1 : 2));
+	}
+	auto concat = calc(&cx, "v + w");
+	auto path = calc(&cx, "v / w");
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	EXPECT_TRUE(concat.is_string());
+	EXPECT_EQ(concat.to_stdstring(), "bcdecd");
+	EXPECT_TRUE(path.is_string());
+	EXPECT_EQ(path.to_stdstring(), "bcde/cd");
+	calc(&cx, "-w");
+	EXPECT_EQ(cx.what_error(), "Cannot subtract strings");
 }
 
 TEST(Calc, TypeErrors)
