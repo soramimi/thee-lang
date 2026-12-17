@@ -295,7 +295,8 @@ public:
 	{
 		auto type = value.is_i64() ? VariableType::I64 :
 					value.is_f64() ? VariableType::F64 :
-					value.is_string() ? VariableType::String : VariableType::Auto;
+					value.is_string() ? VariableType::String :
+					value.is_strview() ? VariableType::StringView : VariableType::Auto;
 		variables[std::string(name)] = std::make_shared<Variable>(Variable{type, value});
 	}
 	void set_auto_variable(std::string_view name, Variant const &value)
@@ -370,11 +371,10 @@ double Variant::to_f64(Context *cx) const
 	if (is_i64()) {
 		return static_cast<double>(std::get<int64_t>(value));
 	}
-	if (is_string()) {
+	if (is_string() || is_strview()) {
+		if (!validate_text(cx)) return std::nan("");
 		double val = 0;
-		String const &str = std::get<String>(value);
-		assert(str.string_);
-		std::string_view s = *str.string_;
+		auto s = *to_strview().bytes();
 		int n;
 		
 		n = parse_number(cx, s.data(), s.data() + s.size(), &val);
@@ -413,12 +413,12 @@ int64_t Variant::to_i64(Context *cx) const
 		}
 		return static_cast<int64_t>(v);
 	}
-	if (is_string()) {
-		String const &s = std::get<String>(value);
-		assert(s.string_);
+	if (is_string() || is_strview()) {
+		if (!validate_text(cx)) return 0;
+		auto s = *to_strview().bytes();
 		size_t consumed = 0;
 		bool overflowed = false;
-		int64_t n = toi<int64_t>(*s.string_, &consumed, &overflowed);
+		int64_t n = toi<int64_t>(s, &consumed, &overflowed);
 		if (overflowed) {
 			cx->push_error("Integer overflow");
 			return 0;
@@ -1670,7 +1670,7 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 				initial = std::string();
 			} else if (sym == kw_strview) {
 				def->type = VariableType::StringView;
-				initial = StringView();
+				initial = std::string();
 			}
 			
 			if (accept_next_char(cx, &s, '=')) {
@@ -1792,8 +1792,8 @@ bool boolean_cast(Context *cx, Variant const &v)
 		return right.to_i64(cx) != 0;
 	} else if (right.is_f64()) {
 		return right.to_f64(cx) != 0.0;
-	} else if (right.is_string()) {
-		return !right.to_stdstring().empty();
+	} else if (right.is_string() || right.is_strview()) {
+		return !right.to_strview().bytes()->empty();
 	} else if (right.is_monostate()) {
 		return false;
 	} else {
@@ -2231,7 +2231,7 @@ static std::optional<Function> parse_function_definition(Context *cx, std::strin
 	int n = parse_symbol(cx, s, &type);
 	auto return_type = function_value_type(type);
 	if (!return_type && type != kw_void) {
-		cx->push_error("Expected return type (void, i64, f64 or string)");
+		cx->push_error("Expected return type (void, i64, f64, string or strview)");
 		return std::nullopt;
 	}
 	s.remove_prefix(n);
@@ -2596,6 +2596,64 @@ TEST(Calc, SliceDiagnostics)
 		calc(&bad, "func void f() {\n  slice(" + args + ");\n}\nf();");
 		EXPECT_EQ(bad.diagnostic(), error + "\n  f called at 4:1");
 	}
+}
+
+TEST(Calc, StrviewTypeRules)
+{
+	Context cx;
+	auto result = calc(&cx, R"(
+		func strview identity(strview x) { return x; }
+		strview v;
+		i64 n = 0;
+		if (v) n = 1;
+		v = "abc";
+		if (v) n = n + 2;
+		auto w = identity(v);
+		v = slice(w, 1, 3);
+		v;
+	)");
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	EXPECT_EQ(cx.get_variable("n").to_i64(&cx), 2);
+	EXPECT_TRUE(cx.get_variable("w").is_strview());
+	ASSERT_TRUE(result.is_strview());
+	EXPECT_EQ(result.to_stdstring(), "bc");
+	cx.set_variable("host", result);
+	calc(&cx, "host = 42;");
+	EXPECT_TRUE(cx.has_error());
+	EXPECT_EQ(cx.get_variable("host").to_stdstring(), "bc");
+	for (auto code : {"strview x = 42;", "func strview f() { return 42; } auto x = f();",
+					  "func strview f(strview a) { return a; } auto x = f(42);"}) {
+		Context bad;
+		calc(&bad, code);
+		EXPECT_TRUE(bad.has_error()) << code;
+		EXPECT_FALSE(bad.find_variable("x"));
+	}
+}
+
+TEST(Calc, StrviewNumbers)
+{
+	Context cx;
+	calc(&cx, R"(
+		func i64 number(i64 x) { return x; }
+		auto v = slice("x123y", 1, 4);
+		i64 i = number(v);
+		f64 f;
+		f = v;
+	)");
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	EXPECT_EQ(cx.get_variable("i").to_i64(&cx), 123);
+	EXPECT_DOUBLE_EQ(cx.get_variable("f").to_f64(&cx), 123.0);
+	for (std::string code : {R"(i64 i=v;)", R"(f64 f=v;)"}) {
+		for (std::string value : {"", "123x", "1e9999", "12.3x"}) {
+			Context bad;
+			bad.set_variable("v", StringView(String(value)));
+			calc(&bad, code);
+			EXPECT_TRUE(bad.has_error()) << value << code;
+		}
+	}
+	Context bad;
+	calc(&bad, R"(i64 i = slice("x9223372036854775808y",1,20);)");
+	EXPECT_EQ(bad.what_error(), "Integer overflow");
 }
 
 TEST(Calc, TypeErrors)
@@ -3489,7 +3547,7 @@ TEST(Calc, RedeclarationAndBlockScope)
 TEST(Calc, ReservedVariableNames)
 {
 	for (auto name : {"if", "else", "for", "while", "do", "break", "return", "func",
-					  "i64", "f64", "string", "auto", "void", "NaN", "Infinity"}) {
+					  "i64", "f64", "string", "strview", "auto", "void", "NaN", "Infinity"}) {
 		Context cx;
 		calc(&cx, std::string("i64 valid = 1, ") + name + ";");
 		EXPECT_EQ(cx.what_error(), std::string("Reserved variable name: ") + name);
@@ -3615,7 +3673,7 @@ TEST(Calc, UserFunctionDepthAfterError)
 
 TEST(Calc, FunctionRegistration)
 {
-	for (auto source : {"func void if() {}", "func void sqrt() {}", "func void old() {}",
+	for (auto source : {"func void if() {}", "func void sqrt() {}", "func void slice() {}", "func void old() {}",
 						"func void pending() {}", "func void outer() { func void inner() {} }"}) {
 		Context cx;
 		calc(&cx, "i64 x = 0; func void old() { x = 1; }");
