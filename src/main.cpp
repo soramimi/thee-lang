@@ -109,8 +109,8 @@ class String {
 public:
 	std::shared_ptr<const std::string> string_;
 	String() = default;
-	String(std::string const &s)
-		: string_(std::make_shared<const std::string>(s))
+	String(std::string s)
+		: string_(std::make_shared<const std::string>(std::move(s)))
 	{
 	}
 	size_t size() const
@@ -172,7 +172,7 @@ public:
 	}
 	Variant(double v) : value(v) {}
 	Variant(int64_t v) : value(v) {}
-	Variant(std::string const &s) : value(String{s}) {}
+	Variant(std::string s) : value(String{std::move(s)}) {}
 	Variant(StringView s) : value(s) {}
 	Variant(Symbol const &s) : value(s) {}
 	Variant(std::shared_ptr<Statement> st) : value(st) {}
@@ -965,7 +965,11 @@ static std::string sprint_(Context *cx, std::vector<Statement> const &args, bool
 		if (i != 0) {
 			line += ' ';
 		}
-		line += arg.to_stdstring();
+		if (arg.is_string() || arg.is_strview()) {
+			line.append(*arg.to_strview().bytes());
+		} else {
+			line += arg.to_stdstring();
+		}
 	}
 	if (ln) {
 		line += '\n';
@@ -1056,16 +1060,18 @@ static std::string printf_(Context *cx, std::vector<Statement> const &args)
 		cx->push_error("First argument of printf must be a string");
 		return {};
 	}
-		auto bytes = format->bytes();
+	auto bytes = format->bytes();
 	if (!bytes) {
 		cx->push_error("Invalid strview");
 		return {};
 	}
-	std::string s(*bytes);
-	fmt f(s);
+	// The formatter looks ahead past a trailing '%' for a second '%'.
+	std::string terminated(*bytes);
+	fmt f(terminated);
 	for (size_t i = 1; i < args.size(); i++) {
 		Variant arg = eval_argument(cx, args[i]);
 		if (cx->has_error()) return {};
+		// Non-string format specifiers may require a NUL-terminated argument.
 		f.arg(arg.to_stdstring());
 	}
 	return f.str();
@@ -1087,8 +1093,7 @@ Variant lib_std_eprintf(Context *cx, std::vector<Statement> const &args)
 
 Variant lib_std_sprintf(Context *cx, std::vector<Statement> const &args)
 {
-	std::string line = printf_(cx, args);
-	return Variant(line);
+	return Variant(printf_(cx, args));
 }
 
 typedef Variant (*function_t)(Context *cx, std::vector<Statement> const &args);
@@ -1270,7 +1275,7 @@ int parse_factor(Context *cx, std::string_view s, Variant *var)
 		if (cx->has_error()) return 0;
 		if (n > 0) {
 			s.remove_prefix(n);
-			var->value = str;
+			var->value = std::move(str);
 			return Done();
 		}
 	}	
@@ -1811,7 +1816,7 @@ static std::optional<Variant> convert_value(Context *cx, VariableType type, Vari
 	} else if (type == VariableType::I64) {
 		result = value.to_i64(cx);
 	} else if (type == VariableType::String) {
-		result = value.to_stdstring();
+		result = value.is_string() ? value : Variant(value.to_stdstring());
 	} else if (type == VariableType::StringView) {
 		StringView sv = value.to_strview();
 		if (sv) {
@@ -2048,10 +2053,16 @@ EvalStatus eval2(Context *cx, Statement const &st, Variant *left)
 		} else if (left->is_monostate() && f.op == op_add && (right.is_string() || right.is_strview())) {
 			*left = std::move(right);
 		} else if ((left->is_monostate() || left->is_string() || left->is_strview()) && (right.is_string() || right.is_strview())) {
-			std::string x = left->to_stdstring();
-			std::string y = right.to_stdstring();
+			// Keep both owners alive until the operation has consumed the views.
+			auto lhs = left->to_strview();
+			auto rhs = right.to_strview();
+			auto x = left->is_monostate() ? std::string_view{} : *lhs.bytes();
+			auto y = *rhs.bytes();
 			if (f.op == op_add) {
-				left->value = x + y;
+				std::string joined;
+				joined.reserve(x.size() + y.size());
+				joined.append(x).append(y);
+				left->value = std::move(joined);
 			} else if (f.op == op_sub) {
 				cx->push_error("Cannot subtract strings");
 				return Error;
@@ -2703,6 +2714,38 @@ TEST(Calc, StrviewFormatting)
 			}
 		}
 	}
+}
+
+TEST(Calc, SliceStorage)
+{
+	for (size_t size : {6, 8192}) {
+		Context cx;
+		std::string text(size, 'a');
+		text[2] = 'b';
+		cx.set_variable("s", text);
+		cx.set_variable("n", int64_t(size));
+		calc(&cx, R"(
+			auto v = slice(s, 1, n);
+			auto w = slice(v, 1, n);
+			string copy = w;
+		)");
+		ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+		auto source = cx.get_variable("s").to_strview();
+		auto v = cx.get_variable("v").to_strview();
+		auto w = cx.get_variable("w").to_strview();
+		auto copy = cx.get_variable("copy");
+		ASSERT_TRUE(source && v && w && copy.is_string());
+		EXPECT_EQ(v.bytes()->data(), source.bytes()->data() + 1);
+		EXPECT_EQ(w.bytes()->data(), source.bytes()->data() + 2);
+		EXPECT_NE(copy.to_strview().bytes()->data(), w.bytes()->data());
+		EXPECT_EQ(copy.to_stdstring(), text.substr(2));
+	}
+}
+
+TEST(Calc, StrviewFormatBoundary)
+{
+	EXPECT_EQ(calc_string(R"(sprintf(slice("x%s",1,2), "abc"))"), calc_string(R"(sprintf("%", "abc"))"));
+	EXPECT_EQ(calc_string(R"(sprintf("%d", slice("x1234",1,3)))"), "12");
 }
 
 TEST(Calc, TypeErrors)
