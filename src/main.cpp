@@ -979,29 +979,41 @@ Variant lib_std_slice(Context *cx, std::vector<Statement> const &args)
 		cx->push_error("slice() takes exactly three arguments");
 		return {};
 	}
-	auto s = require_strview_argument(cx, args[0]);
+	auto argument_error = [&](size_t i, std::string const &message) {
+		if (!args[i].instructions.empty()) cx->location = args[i].instructions.front().location;
+		cx->push_error("slice() argument " + std::to_string(i + 1) + ": " + message);
+	};
+	auto type_name = [](Variant const &v) -> std::string {
+		if (v.is_i64()) return "i64";
+		if (v.is_f64()) return "f64";
+		if (v.is_string()) return "string";
+		if (v.is_strview()) return "strview";
+		return "void";
+	};
+	auto source = eval_argument(cx, args[0]);
 	if (cx->has_error()) return {};
-	if (!s) {
-		cx->push_error("First argument of slice must be a string or strview");
+	if (!source.is_string() && !source.is_strview()) {
+		argument_error(0, "expected string or strview, got " + type_name(source));
 		return {};
 	}
-	const size_t length = s->bytes()->size();
+	auto s = source.to_strview();
+	const size_t length = s.bytes()->size();
 	size_t indices[2];
 	for (size_t i = 1; i <= 2; ++i) {
 		auto arg = eval_argument(cx, args[i]);
 		if (cx->has_error()) return {};
 		if (!arg.is_i64()) {
-			cx->push_error("slice index must be i64");
+			argument_error(i, "expected i64, got " + type_name(arg));
 			return {};
 		}
 		auto index = std::get<int64_t>(arg.value);
 		if (index < 0) {
-			cx->push_error("slice index must be non-negative");
+			argument_error(i, "negative index " + std::to_string(index));
 			return {};
 		}
 		indices[i - 1] = std::min<uint64_t>(index, length);
 	}
-	return s->slice(indices[0], indices[1]);
+	return s.slice(indices[0], indices[1]);
 }
 
 Variant lib_std_print(Context *cx, std::vector<Statement> const &args)
@@ -2544,6 +2556,45 @@ TEST(Calc, SliceInvalidIndices)
 			calc(&cx, "slice(\"abc\"," + args + ")");
 			EXPECT_NE(cx.what_error().find("slice"), std::string::npos) << args << cx.diagnostic();
 		}
+	}
+}
+
+TEST(Calc, SliceArgumentOrder)
+{
+	Context cx;
+	auto result = calc(&cx, R"(i64 i = 0; slice("abcd", i = i + 1, i = i + 1);)");
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	EXPECT_EQ(result.to_stdstring(), "b");
+	EXPECT_EQ(cx.get_variable("i").to_i64(&cx), 2);
+	for (std::string call : {"slice(i=1,2)", "slice(i=1,2,3,4)", "slice(42,i=1,2)",
+							 R"(slice("abc",-1,i=2))", R"(slice("abc",1.5,i=2))",
+							 R"(slice("abc",1/0,i=2))", R"(slice("abc",missing,i=2))"}) {
+		SCOPED_TRACE(call);
+		for (auto target : {"strview v", "old"}) {
+			Context bad;
+			calc(&bad, std::string(R"(i64 i=0; strview old="abc"; )") + target + "=" + call + "; i=9;");
+			EXPECT_TRUE(bad.has_error());
+			EXPECT_EQ(bad.get_variable("i").to_i64(&bad), 0);
+			EXPECT_FALSE(bad.find_variable("v"));
+			EXPECT_EQ(bad.get_variable("old").to_stdstring(), "abc");
+		}
+	}
+}
+
+TEST(Calc, SliceDiagnostics)
+{
+	Context cx;
+	calc(&cx, "string s = \"abc\";\nslice(s, 0, s = \"2\");");
+	EXPECT_EQ(cx.diagnostic(), "2:13: slice() argument 3: expected i64, got string");
+	EXPECT_EQ(cx.get_variable("s").to_stdstring(), "2");
+	for (auto [args, error] : std::vector<std::pair<std::string, std::string>>{
+		{"42,0,2", "2:9: slice() argument 1: expected string or strview, got i64"},
+		{"\"a\", -1,2", "2:14: slice() argument 2: negative index -1"},
+		{"\"a\", 1 / 0,2", "2:16: Division by zero"},
+		{"\"a\", missing,2", "2:14: Undefined variable: missing"}}) {
+		Context bad;
+		calc(&bad, "func void f() {\n  slice(" + args + ");\n}\nf();");
+		EXPECT_EQ(bad.diagnostic(), error + "\n  f called at 4:1");
 	}
 }
 
