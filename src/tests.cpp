@@ -217,6 +217,58 @@ TEST(Calc, BitwiseErrors)
 	}
 }
 
+TEST(Calc, CompoundAssignment)
+{
+	EXPECT_EQ(calc_i64("i64 n=3; n+=2*4; n-=1; n*=3; n/=4;"), 7);
+	EXPECT_EQ(calc_i64("i64 a=1,b=2; a += b *= 3; a*10+b;"), 76);
+	EXPECT_EQ(calc_i64("i64 x=1,y=0; y = x += 2; x+y;"), 6);
+	EXPECT_EQ(calc_i64("i64 i=0,sum=0; for (i=0;i<5;i+=1) { if(i==3) break; sum+=i; } sum+i;"), 6);
+	EXPECT_EQ(calc_f64("f64 x=1.5; x*=2; x-=0.5; x/=2;"), 1.25);
+	EXPECT_EQ(calc_string(R"(string s="a"; s+="b"; s/="c";)"), "ab/c");
+	Context cx;
+	auto result = calc(&cx, "i64 n=3; n+=1.8;");
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	EXPECT_TRUE(result.is_i64());
+	EXPECT_EQ(result.to_i64(&cx), 4);
+	EXPECT_TRUE(calc(&cx, "auto v=1; v+=0.5;").is_f64());
+	auto view = calc(&cx, R"(strview s="a"; s+="bc";)");
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	EXPECT_TRUE(view.is_strview());
+	EXPECT_EQ(view.to_stdstring(), "abc");
+}
+
+TEST(Calc, CompoundAssignmentEvaluation)
+{
+	Context cx;
+	auto result = calc(&cx, R"(
+		i64 calls=0, x=5;
+		func i64 change() { calls+=1; x=100; return 2; }
+		false && (x+=change());
+		x+=change();
+	)");
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	EXPECT_EQ(result.to_i64(&cx), 7);
+	EXPECT_EQ(cx.get_variable("calls").to_i64(&cx), 1);
+	EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 7);
+}
+
+TEST(Calc, CompoundAssignmentErrors)
+{
+	for (auto source : {"x/=0", "x+=9223372036854775807", "x-=-9223372036854775808",
+						"x*=9223372036854775807", "x+=1e30", "x+=missing", "x-=true",
+						"1+=(x=9)", "(x+1)*=3", "missing+=1", "x +=", "auto y; y+=1"}) {
+		Context cx;
+		cx.set_variable("x", int64_t{7});
+		calc(&cx, std::string(source) + "; x=0;");
+		EXPECT_TRUE(cx.has_error()) << source;
+		EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 7) << source;
+	}
+	Context cx;
+	calc(&cx, "i64 x=-9223372036854775808; x/=-1;");
+	EXPECT_EQ(cx.what_error(), "Integer overflow");
+	EXPECT_EQ(cx.get_variable("x").to_i64(&cx), INT64_MIN);
+}
+
 TEST(Calc, Double)
 {
 	EXPECT_EQ(calc_f64("42"), 42);

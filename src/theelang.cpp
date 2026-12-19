@@ -785,6 +785,10 @@ int parse_binary_operator(Context *cx, std::string_view s, Operator *op_out)
 		{ 7, op_le },
 		{ 8, op_shl },
 		{ 8, op_shr },
+		{ 1, op_add_assign },
+		{ 1, op_sub_assign },
+		{ 1, op_mul_assign },
+		{ 1, op_div_assign },
 		{ 1, op_assign },
 		{ 4, op_bit_or },
 		{ 5, op_bit_xor },
@@ -804,6 +808,15 @@ int parse_binary_operator(Context *cx, std::string_view s, Operator *op_out)
 	}
 
 	return 0;
+}
+
+static std::string_view compound_operation(Operator const &op)
+{
+	if (op == op_add_assign) return op_add;
+	if (op == op_sub_assign) return op_sub;
+	if (op == op_mul_assign) return op_mul;
+	if (op == op_div_assign) return op_div;
+	return {};
 }
 
 int parse_formula(Context *cx, std::string_view s, int current_priority, Statement *st)
@@ -836,7 +849,9 @@ int parse_formula(Context *cx, std::string_view s, int current_priority, Stateme
 		}
 		{
 			std::shared_ptr<Statement> operand = std::make_shared<Statement>();
-			int n = parse_formula(cx, s, op.priority() + 1, operand.get());
+			// Assignments associate to the right.
+			bool assignment = op == op_assign || !compound_operation(op).empty();
+			int n = parse_formula(cx, s, op.priority() + (assignment ? 0 : 1), operand.get());
 			if (cx->has_error()) {
 				return 0;
 			}
@@ -1445,6 +1460,28 @@ EvalStatus eval2(Context *cx, const Statement &st, Variant *left)
 			*left = value;
 			continue;
 		}
+		// Resolve the target once, before evaluating the right-hand side.
+		std::shared_ptr<Variable> target;
+		auto compound = compound_operation(f.op);
+		if (f.op == op_assign || !compound.empty()) {
+			auto symbol = std::get_if<Symbol>(&left->value);
+			if (!symbol) {
+				cx->push_error("Left-hand side of assignment must be a variable");
+				return Error;
+			}
+			target = symbol->lvalue.lock();
+			if (!target) {
+				cx->push_error("Undefined variable: " + symbol->name);
+				return Error;
+			}
+			if (!compound.empty()) {
+				if (target->value.is_monostate()) {
+					cx->push_error("Uninitialized variable: " + symbol->name);
+					return Error;
+				}
+				*left = target->value;
+			}
+		}
 		Variant right = f.operand;
 		if (std::shared_ptr<Statement> const *p = std::get_if<std::shared_ptr<Statement>>(&right.value)) {
 			auto [stat, val] = eval(cx, *p->get());
@@ -1525,80 +1562,68 @@ EvalStatus eval2(Context *cx, const Statement &st, Variant *left)
 			cx->push_error("Remainder requires two i64 operands");
 			return Error;
 		}
-		if (f.op == op_assign) {
-			right = rvalue(cx, right);
+		// Compound assignments use the same operations and checks as ordinary arithmetic.
+		auto op = compound.empty() ? f.op : Operator(compound, f.op.priority());
+		if (op == op_assign) {
+			*left = rvalue(cx, right);
 			if (cx->has_error()) return Error;
-			if (Symbol *p = std::get_if<Symbol>(&left->value)) {
-				auto lvalue = p->lvalue.lock();
-				if (!lvalue) {
-					cx->push_error("Undefined variable: " + p->name);
-					return Error;
-				}
-				auto converted = convert_value(cx, lvalue->type, right);
-				if (!converted) return Error;
-				lvalue->value = *converted;
-				*left = lvalue->value;
-			} else {
-				cx->push_error("Left-hand side of assignment must be a variable");
-				return Error;
-			}
-		} else if (left->is_monostate() && f.op == op_add && (right.is_bool() || right.is_string() || right.is_strview())) {
+		} else if (left->is_monostate() && op == op_add && (right.is_bool() || right.is_string() || right.is_strview())) {
 			*left = std::move(right);
-		} else if (left->is_bool() && right.is_bool() && (f.op == op_eq || f.op == op_ne)) {
+		} else if (left->is_bool() && right.is_bool() && (op == op_eq || op == op_ne)) {
 			bool equal = std::get<bool>(left->value) == std::get<bool>(right.value);
-			left->value = f.op == op_eq ? equal : !equal;
+			left->value = op == op_eq ? equal : !equal;
 		} else if ((left->is_monostate() || left->is_string() || left->is_strview()) && (right.is_string() || right.is_strview())) {
 			// Keep both owners alive until the operation has consumed the views.
 			auto lhs = left->to_strview();
 			auto rhs = right.to_strview();
 			auto x = left->is_monostate() ? std::string_view{} : *lhs.bytes();
 			auto y = *rhs.bytes();
-			if (f.op == op_add) {
+			if (op == op_add) {
 				std::string joined;
 				joined.reserve(x.size() + y.size());
 				joined.append(x).append(y);
 				left->value = std::move(joined);
-			} else if (f.op == op_sub) {
+			} else if (op == op_sub) {
 				cx->push_error("Cannot subtract strings");
 				return Error;
-			} else if (f.op == op_mul) {
+			} else if (op == op_mul) {
 				cx->push_error("Cannot multiply strings");
 				return Error;
-			} else if (f.op == op_div) {
+			} else if (op == op_div) {
 				left->value = joinpath(x, y);
-			} else if (f.op == op_eq) {
+			} else if (op == op_eq) {
 				left->value = int64_t(x == y);
-			} else if (f.op == op_ne) {
+			} else if (op == op_ne) {
 				left->value = int64_t(x != y);
-			} else if (f.op == op_lt) {
+			} else if (op == op_lt) {
 				left->value = int64_t(x < y);
-			} else if (f.op == op_le) {
+			} else if (op == op_le) {
 				left->value = int64_t(x <= y);
-			} else if (f.op == op_gt) {
+			} else if (op == op_gt) {
 				left->value = int64_t(x > y);
-			} else if (f.op == op_ge) {
+			} else if (op == op_ge) {
 				left->value = int64_t(x >= y);
 			}
 		} else if ((left->is_monostate() || left->is_i64()) && right.is_i64()) {
 			int64_t x = rvalue(cx, *left).to_i64(cx);
 			int64_t y = rvalue(cx, right).to_i64(cx);
 			int64_t result = 0;
-			if (f.op == op_add) {
+			if (op == op_add) {
 				if (!checked_add(x, y, &result)) {
 					cx->push_error("Integer overflow");
 					return Error;
 				}
-			} else if (f.op == op_sub) {
+			} else if (op == op_sub) {
 				if (!checked_sub(x, y, &result)) {
 					cx->push_error("Integer overflow");
 					return Error;
 				}
-			} else if (f.op == op_mul) {
+			} else if (op == op_mul) {
 				if (!checked_mul(x, y, &result)) {
 					cx->push_error("Integer overflow");
 					return Error;
 				}
-			} else if (f.op == op_div || f.op == op_mod) {
+			} else if (op == op_div || op == op_mod) {
 				if (y == 0) {
 					cx->push_error("Division by zero");
 					return Error;
@@ -1607,18 +1632,18 @@ EvalStatus eval2(Context *cx, const Statement &st, Variant *left)
 					cx->push_error("Integer overflow");
 					return Error;
 				}
-				result = f.op == op_mod ? x % y : x / y;
-			} else if (f.op == op_eq) {
+				result = op == op_mod ? x % y : x / y;
+			} else if (op == op_eq) {
 				result = (x == y) ? 1 : 0;
-			} else if (f.op == op_ne) {
+			} else if (op == op_ne) {
 				result = (x != y) ? 1 : 0;
-			} else if (f.op == op_lt) {
+			} else if (op == op_lt) {
 				result = (x < y) ? 1 : 0;
-			} else if (f.op == op_le) {
+			} else if (op == op_le) {
 				result = (x <= y) ? 1 : 0;
-			} else if (f.op == op_gt) {
+			} else if (op == op_gt) {
 				result = (x > y) ? 1 : 0;
-			} else if (f.op == op_ge) {
+			} else if (op == op_ge) {
 				result = (x >= y) ? 1 : 0;
 			}
 			left->value = result;
@@ -1627,31 +1652,29 @@ EvalStatus eval2(Context *cx, const Statement &st, Variant *left)
 			double y = rvalue(cx, right).to_f64(cx);
 			if (std::isnan(x) || std::isnan(y)) {
 				left->value = std::nan("");
-				continue;
-			}
-			if (f.op == op_add) {
+			} else if (op == op_add) {
 				left->value = x + y;
-			} else if (f.op == op_sub) {
+			} else if (op == op_sub) {
 				left->value = x - y;
-			} else if (f.op == op_mul) {
+			} else if (op == op_mul) {
 				left->value = x * y;
-			} else if (f.op == op_div) {
+			} else if (op == op_div) {
 				if (y == 0.0) {
 					cx->push_error("Division by zero");
 					return Error;
 				}
 				left->value = x / y;
-			} else if (f.op == op_eq) {
+			} else if (op == op_eq) {
 				left->value = (x == y) ? 1 : 0;
-			} else if (f.op == op_ne) {
+			} else if (op == op_ne) {
 				left->value = (x != y) ? 1 : 0;
-			} else if (f.op == op_lt) {
+			} else if (op == op_lt) {
 				left->value = (x < y) ? 1 : 0;
-			} else if (f.op == op_le) {
+			} else if (op == op_le) {
 				left->value = (x <= y) ? 1 : 0;
-			} else if (f.op == op_gt) {
+			} else if (op == op_gt) {
 				left->value = (x > y) ? 1 : 0;
-			} else if (f.op == op_ge) {
+			} else if (op == op_ge) {
 				left->value = (x >= y) ? 1 : 0;
 			}
 		} else if (left->is_monostate() && right.is_monostate()) {
@@ -1670,6 +1693,12 @@ EvalStatus eval2(Context *cx, const Statement &st, Variant *left)
 		} else {
 			cx->push_error("Type mismatch: cannot operate on different types");
 			return Error;
+		}
+		if (target) {
+			auto converted = convert_value(cx, target->type, *left);
+			if (!converted) return Error;
+			target->value = *converted;
+			*left = target->value;
 		}
 	}
 	return Normal;

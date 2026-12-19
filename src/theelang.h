@@ -307,6 +307,10 @@ static constexpr std::string_view op_lt = "<";
 static constexpr std::string_view op_gt = ">";
 static constexpr std::string_view op_le = "<=";
 static constexpr std::string_view op_ge = ">=";
+static constexpr std::string_view op_add_assign = "+=";
+static constexpr std::string_view op_sub_assign = "-=";
+static constexpr std::string_view op_mul_assign = "*=";
+static constexpr std::string_view op_div_assign = "/=";
 static constexpr std::string_view op_assign = "=";
 static constexpr std::string_view op_define = "define";
 
