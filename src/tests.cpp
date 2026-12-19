@@ -321,6 +321,91 @@ TEST(Calc, ConditionalErrors)
 	}
 }
 
+TEST(Calc, ContinueLoops)
+{
+	EXPECT_EQ(calc_i64(R"(
+		i64 i=0, sum=0;
+		while (i<5) {
+			i+=1;
+			if (i%2==0) continue;
+			sum+=i;
+		}
+		sum;
+	)"), 9);
+	EXPECT_EQ(calc_i64(R"(
+		i64 i=0, sum=0;
+		do {
+			i+=1;
+			if (i>5) break;
+			if (i==3) continue;
+			sum+=i;
+		} while (i<3);
+		sum*10+i;
+	)"), 33);
+	EXPECT_EQ(calc_i64(R"(
+		i64 i=0, sum=0, visits=0;
+		for (i=0; i<5; i+=1) {
+			if ((visits+=1)>5) break;
+			if (i%2==0) continue;
+			sum+=i;
+		}
+		sum*10+i;
+	)"), 45);
+}
+
+TEST(Calc, ContinueNestedScopes)
+{
+	Context cx;
+	auto result = calc(&cx, R"(
+		func i64 run() {
+			i64 i=0, total=0;
+			while (i<3) {
+				i+=1;
+				i64 j=0;
+				while (j<5) {
+					i64 local=j;
+					j+=1;
+					if (local==0) { if (i>0) continue; }
+					if (j==3) break;
+					total+=1;
+				}
+				if (i<3) continue;
+				return total;
+			}
+			return -1;
+		}
+		run();
+	)");
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	EXPECT_EQ(result.to_i64(&cx), 3);
+	EXPECT_TRUE(cx.local_scopes.empty());
+	EXPECT_EQ(cx.breakable, 0);
+}
+
+TEST(Calc, ContinueErrors)
+{
+	for (auto source : {"continue;", "while (false) {} continue;", "do { break; } while (true); continue;",
+						"func void f() { continue; } while (true) { f(); break; }"}) {
+		Context cx;
+		calc(&cx, source);
+		EXPECT_EQ(cx.what_error(), "Continue statement not within a loop") << source;
+		EXPECT_EQ(cx.breakable, 0);
+		EXPECT_TRUE(cx.local_scopes.empty());
+		EXPECT_EQ(cx.call_depth, 0u);
+	}
+	for (auto source : {"i64 i=0; for(i=0;i<1;i=1/0) continue;", "do { continue; } while (1/0);"}) {
+		Context cx;
+		calc(&cx, source);
+		EXPECT_EQ(cx.what_error(), "Division by zero");
+		EXPECT_EQ(cx.breakable, 0);
+	}
+	for (auto source : {"while(false) { continue 1; }", "func void continue() {}", "func void f(i64 continue) {}"}) {
+		Context cx;
+		calc(&cx, source);
+		EXPECT_TRUE(cx.has_error()) << source;
+	}
+}
+
 TEST(Calc, Double)
 {
 	EXPECT_EQ(calc_f64("42"), 42);
@@ -1599,7 +1684,7 @@ TEST(Calc, RedeclarationAndBlockScope)
 
 TEST(Calc, ReservedVariableNames)
 {
-	for (auto name : {"if", "else", "for", "while", "do", "break", "return", "func",
+	for (auto name : {"if", "else", "for", "while", "do", "break", "continue", "return", "func",
 					  "i64", "f64", "string", "strview", "auto", "void", "NaN", "Infinity"}) {
 		Context cx;
 		calc(&cx, std::string("i64 valid = 1, ") + name + ";");

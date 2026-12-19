@@ -531,6 +531,7 @@ bool is_reserved_name(std::string_view name)
 		kw_while,
 		kw_do,
 		kw_break,
+		kw_continue,
 		kw_return,
 		kw_func,
 		kw_f64,
@@ -1115,12 +1116,14 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 		st->instructions.emplace_back(Operator(kw_for, 0), Variant{}, location);
 		st->instructions.back().control_flow = cf_for;
 		return s.data() - head;
-	} else if (n > 0 && sym == kw_break) {
+	} else if (n > 0 && (sym == kw_break || sym == kw_continue)) {
 		s.remove_prefix(n);
-
-		st->instructions.emplace_back(Operator(kw_break, 0), Variant{}, location);
-
-		(void)accept_next_char(cx, &s, ';');
+		auto keyword = sym == kw_break ? kw_break : kw_continue;
+		st->instructions.emplace_back(Operator(keyword, 0), Variant{}, location);
+		if (!accept_next_char(cx, &s, ';') && sym == kw_continue && !s.empty() && s.front() != '}') {
+			cx->push_error("Expected ';' after continue");
+			return 0;
+		}
 		return s.data() - head;
 	} else if (n > 0 && is_type_name(sym)) {
 		s.remove_prefix(n);
@@ -1395,7 +1398,8 @@ EvalStatus eval_loop(Context *cx, const Block &condition, const Block &body, boo
 		auto status = eval_body(cx, body, result);
 		--cx->breakable;
 		if (status == Break) return Normal;
-		if (status != Normal) return status;
+		// Continue still runs the for update before the next condition check.
+		if (status != Normal && status != Continue) return status;
 		if (update && std::get<0>(eval(cx, *update)) == Error) return Error;
 	}
 }
@@ -1447,14 +1451,11 @@ EvalStatus eval2(Context *cx, const Statement &st, Variant *left)
 			auto const &loop = std::get<std::shared_ptr<ControlFlowDoWhile>>(f.control_flow);
 			return eval_loop(cx, *loop->cond_expr, *loop->body_block, true, left);
 		}
-		if (f.op == kw_break) {
-			// std::shared_ptr<ControlFlowBreak> const &cf_break = *std::get_if<std::shared_ptr<ControlFlowBreak>>(&f.control_flow);
-			if (cx->breakable > 0) {
-				return Break;
-			} else {
-				cx->push_error("Break statement not within a loop");
-				return Error;
-			}
+		if (f.op == kw_break || f.op == kw_continue) {
+			if (cx->breakable > 0) return f.op == kw_break ? Break : Continue;
+			cx->push_error(f.op == kw_break ? "Break statement not within a loop" :
+						   "Continue statement not within a loop");
+			return Error;
 		}
 		if (f.op == op_define) {
 			auto const &def = std::get<std::shared_ptr<Define>>(f.operand.value);

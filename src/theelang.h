@@ -320,6 +320,7 @@ static constexpr std::string_view kw_else = "else";
 static constexpr std::string_view kw_for = "for";
 static constexpr std::string_view kw_while = "while";
 static constexpr std::string_view kw_do = "do";
+static constexpr std::string_view kw_continue = "continue";
 static constexpr std::string_view kw_break = "break";
 static constexpr std::string_view kw_return = "return";
 
@@ -458,6 +459,7 @@ enum EvalStatus {
 	Normal,
 	Return,
 	Break,
+	Continue,
 	Error,
 };
 std::tuple<EvalStatus, Variant> eval(Context *cx, Block const &block);
