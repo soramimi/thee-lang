@@ -73,6 +73,83 @@ TEST(Calc, BoolErrors)
 	}
 }
 
+TEST(Calc, LogicalTruthTable)
+{
+	for (bool a : {false, true}) {
+		for (bool b : {false, true}) {
+			Context cx;
+			cx.set_variable("a", a);
+			cx.set_variable("b", b);
+			for (auto [source, expected] : std::vector<std::pair<std::string, bool>>{
+					{"a && b", a && b}, {"a || b", a || b}, {"!a", !a}, {"!!b", b},
+					{"!a != b", !a != b}, {"!(a && b)", !(a && b)}}) {
+				SCOPED_TRACE(source);
+				auto result = calc(&cx, source);
+				ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+				ASSERT_TRUE(result.is_bool());
+				EXPECT_EQ(std::get<bool>(result.value), expected);
+			}
+		}
+	}
+}
+
+TEST(Calc, LogicalPrecedence)
+{
+	for (auto code : {"true || false && false", "!(false || true) == false",
+					  "false || 3 * 2 + 1 == 7 && !0", "2 * 3 + 1 > 8 && true || true",
+					  "bool x; x = false || true && true; x;",
+					  R"(!"" && "a" && !slice("abc",1,1) && -0.5)",
+					  "false || false || true && true && !false"}) {
+		Context cx;
+		auto result = calc(&cx, code);
+		ASSERT_FALSE(cx.has_error()) << code << cx.diagnostic();
+		ASSERT_TRUE(result.is_bool()) << code;
+		EXPECT_TRUE(std::get<bool>(result.value)) << code;
+	}
+	EXPECT_EQ(calc_i64("(true || false) && false"), 0);
+	EXPECT_EQ(calc_i64("i64 i=0; while (i<5 && !(i==3)) { i=i+1; } i;"), 3);
+}
+
+TEST(Calc, LogicalShortCircuit)
+{
+	Context cx;
+	auto result = calc(&cx, R"(
+		i64 calls = 0;
+		func bool tick() { calls = calls + 1; return true; }
+		false && (calls = 100);
+		true || tick();
+		false && (1 / 0) || true || missing;
+		true || false && unknown();
+		bool a = tick() || tick();
+		bool b = !tick() && tick();
+		a && !b && calls == 2;
+	)");
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	ASSERT_TRUE(result.is_bool());
+	EXPECT_TRUE(std::get<bool>(result.value));
+	EXPECT_EQ(cx.get_variable("calls").to_i64(&cx), 2);
+	EXPECT_EQ(calc_i64("i64 n=0; true && (n=n+1); false || (n=n+1); n;"), 2);
+}
+
+TEST(Calc, LogicalErrors)
+{
+	for (auto source : {"!", "true &&", "false ||", "true & false", "true | false",
+						"true || (1 + )", "false && (", "&& true", "false || || true"}) {
+		Context cx;
+		calc(&cx, source);
+		EXPECT_TRUE(cx.has_error()) << source;
+	}
+	for (auto source : {"!missing", "false || missing", "true && missing", "missing || true"}) {
+		Context cx;
+		calc(&cx, source);
+		EXPECT_EQ(cx.what_error(), "Undefined variable: missing") << source;
+	}
+	Context cx;
+	calc(&cx, "bool old=true; old = true && (1/0); old = false;");
+	EXPECT_EQ(cx.what_error(), "Division by zero");
+	EXPECT_EQ(cx.get_variable("old").to_stdstring(), "true");
+}
+
 TEST(Calc, Double)
 {
 	EXPECT_EQ(calc_f64("42"), 42);

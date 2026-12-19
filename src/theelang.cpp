@@ -725,7 +725,8 @@ int parse_factor(Context *cx, std::string_view s, Variant *var)
 		}
 	}
 
-	if (s[0] == '-') {
+	if (s[0] == '-' || s[0] == '!') {
+		auto unary = s[0] == '!' ? op_not : op_sub;
 		s.remove_prefix(1);
 		Variant var2;
 		n = parse_factor(cx, s, &var2);
@@ -735,7 +736,7 @@ int parse_factor(Context *cx, std::string_view s, Variant *var)
 		if (n > 0) {
 			s.remove_prefix(n);
 			std::shared_ptr<Statement> st = std::make_shared<Statement>();
-			st->instructions.emplace_back(Operator(op_sub, 1), var2, location);
+			st->instructions.emplace_back(Operator(unary, 7), var2, location);
 			*var = st;
 			return Done();
 		}
@@ -774,32 +775,22 @@ int parse_binary_operator(Context *cx, std::string_view s, Operator *op_out)
 		int priority;
 		std::string_view op;
 	};
-	static OpItem items[]
-			= {
-		{  1, op_assign },
-		{  2, op_eq     },
-		{  2, op_ge     },
-		{  2, op_gt     },
-		{  2, op_le     },
-		{  2, op_lt     },
-		{  2, op_ne     },
-		{  3, op_add    },
-		{  3, op_sub    },
-		{  4, op_div    },
-		{  4, op_mul    },
+	// Match multi-character operators before their one-character prefixes.
+	static constexpr OpItem items[] = {
+		{ 2, op_or },
+		{ 3, op_and },
+		{ 4, op_eq },
+		{ 4, op_ne },
+		{ 4, op_ge },
+		{ 4, op_le },
+		{ 4, op_gt },
+		{ 4, op_lt },
+		{ 1, op_assign },
+		{ 5, op_add },
+		{ 5, op_sub },
+		{ 6, op_div },
+		{ 6, op_mul },
 	};
-	static bool initialized = false;
-	if (!initialized) {
-		initialized = true;
-		// must be sorted by length descending to avoid ambiguity
-		std::sort(std::begin(items), std::end(items), [](OpItem const &a, OpItem const &b){
-			if (a.op.size() != b.op.size()) {
-				return a.op.size() > b.op.size();
-			}
-			return false;
-		});
-	}
-
 	for (auto const &item : items) {
 		if (Match(item.op.size(), item.priority, item.op)) {
 			return Done();
@@ -823,7 +814,7 @@ int parse_formula(Context *cx, std::string_view s, int current_priority, Stateme
 			return 0;
 		}
 		s.remove_prefix(n);
-		st->instructions.emplace_back(Operator(op_add, 3), var, location);
+		st->instructions.emplace_back(Operator(op_add, 5), var, location);
 	}
 	Operator op(op_add, 1);
 	while (1) {
@@ -845,7 +836,8 @@ int parse_formula(Context *cx, std::string_view s, int current_priority, Stateme
 			}
 			if (n == 0) return 0;
 			s.remove_prefix(n);
-			current_priority = op.priority();
+			// Keep this level's minimum precedence even after a stronger operator.
+			if (current_priority == 0) current_priority = 1;
 			st->instructions.emplace_back(op, Variant(operand), location);
 		}
 	}
@@ -1227,8 +1219,17 @@ Variant rvalue(Context *cx, const Variant &v)
 		if (eval2(cx, *p->get(), &ret) == Error) return {};
 		return rvalue(cx, ret);
 	}
-	auto symbol = std::get_if<Symbol>(&v.value);
-	Variant result = symbol ? cx->get_variable(symbol->name) : v;
+	Variant result;
+	if (auto symbol = std::get_if<Symbol>(&v.value)) {
+		auto variable = cx->find_variable(symbol->name);
+		if (!variable) {
+			cx->push_error("Undefined variable: " + symbol->name);
+			return {};
+		}
+		result = variable->value;
+	} else {
+		result = v;
+	}
 	if (!result.validate_text(cx)) return {};
 	return result;
 }
@@ -1427,6 +1428,17 @@ EvalStatus eval2(Context *cx, const Statement &st, Variant *left)
 			cx->current_scope()[def->name] = std::make_shared<Variable>(Variable{def->type, *converted});
 			continue;
 		}
+		if (f.op == op_and || f.op == op_or) {
+			// The right operand is a parsed statement. Evaluate it only if needed.
+			bool value = boolean_cast(cx, *left);
+			if (cx->has_error()) return Error;
+			if ((f.op == op_and && value) || (f.op == op_or && !value)) {
+				value = boolean_cast(cx, f.operand);
+				if (cx->has_error()) return Error;
+			}
+			*left = value;
+			continue;
+		}
 		Variant right = f.operand;
 		if (std::shared_ptr<Statement> const *p = std::get_if<std::shared_ptr<Statement>>(&right.value)) {
 			auto [stat, val] = eval(cx, *p->get());
@@ -1453,6 +1465,11 @@ EvalStatus eval2(Context *cx, const Statement &st, Variant *left)
 		}
 		if (cx->has_error()) {
 			return Error;
+		}
+		if (f.op == op_not) {
+			*left = !boolean_cast(cx, right);
+			if (cx->has_error()) return Error;
+			continue;
 		}
 		if (f.op != op_assign && (!left->is_monostate() || f.op == op_sub)) {
 			*left = rvalue(cx, *left);

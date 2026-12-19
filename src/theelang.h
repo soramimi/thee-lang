@@ -287,6 +287,9 @@ int parse_symbol(Context *cx, std::string_view s, std::string_view *out);
 int parse_string(Context *cx, char const *begin, char const *end, std::string *out);
 
 
+static constexpr std::string_view op_not = "!";
+static constexpr std::string_view op_and = "&&";
+static constexpr std::string_view op_or = "||";
 static constexpr std::string_view op_add = "+";
 static constexpr std::string_view op_sub = "-";
 static constexpr std::string_view op_mul = "*";
