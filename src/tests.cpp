@@ -185,7 +185,8 @@ TEST(Calc, BitwiseOperators)
 	EXPECT_EQ(calc_i64("~0x8000000000000000"), INT64_MAX);
 	EXPECT_EQ(calc_i64("1 | 3 ^ 6 & 2"), 1);
 	EXPECT_EQ(calc_i64("1 << 2 + 1"), 8);
-	EXPECT_EQ(calc_i64("4 >> 1 == 2 & 3"), 1);
+	EXPECT_EQ(calc_i64("4 >> 1 & 3"), 2);
+	EXPECT_FALSE(calc_i64("4 >> 1 == 2 & 3"));
 	EXPECT_EQ(calc_i64("1 | 0 && 0 || 2 & 1"), 0);
 	EXPECT_EQ(calc_i64("~1 + 2"), 0);
 	EXPECT_EQ(calc_i64("8 >> 1 >> 1"), 2);
@@ -230,7 +231,8 @@ TEST(Calc, CompoundAssignment)
 	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
 	EXPECT_TRUE(result.is_i64());
 	EXPECT_EQ(result.to_i64(&cx), 4);
-	EXPECT_TRUE(calc(&cx, "auto v=1; v+=0.5;").is_f64());
+	EXPECT_TRUE(calc(&cx, "auto v=1; v+=0.5;").is_i64());
+	EXPECT_EQ(cx.get_variable("v").to_i64(&cx), 1);
 	auto view = calc(&cx, R"(strview s="a"; s+="bc";)");
 	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
 	EXPECT_TRUE(view.is_strview());
@@ -1413,8 +1415,8 @@ TEST(Calc, ComparisonTruthTable)
 			Context cx;
 			auto result = calc(&cx, expression);
 			ASSERT_FALSE(cx.has_error()) << cx.what_error();
-			ASSERT_TRUE(result.is_i64());
-			EXPECT_EQ(result.to_i64(&cx), expected);
+			ASSERT_TRUE(result.is_bool());
+			EXPECT_EQ(std::get<bool>(result.value), expected != 0);
 		};
 		check("9007199254740992", "9007199254740993", test.less);
 		check("-1", "-1", test.equal);
@@ -1425,6 +1427,11 @@ TEST(Calc, ComparisonTruthTable)
 		check(R"("a")", R"("ab")", test.less);
 		check(R"("")", R"("")", test.equal);
 		check(R"("b")", R"("aa")", test.greater);
+		check(R"("xa"[1..])", R"("b")", test.less);
+		check(R"("a")", R"("xa"[1..])", test.equal);
+		check(R"("xb"[1..])", R"("xa"[1..])", test.greater);
+		check("NaN", "1", std::string_view(test.op) == "!=");
+		check("1", "NaN", std::string_view(test.op) == "!=");
 	}
 }
 
@@ -1464,15 +1471,18 @@ TEST(Calc, CopyVariablePreservesType)
 	cx.set_auto_variable("y", 2.5);
 	auto number = calc(&cx, "x = y; y = 0; -x");
 	ASSERT_FALSE(cx.has_error()) << cx.what_error();
-	ASSERT_TRUE(number.is_f64());
-	EXPECT_EQ(number.to_f64(&cx), -2.5);
-	EXPECT_EQ(cx.get_variable("x").to_f64(&cx), 2.5);
+	ASSERT_TRUE(number.is_i64());
+	EXPECT_EQ(number.to_i64(&cx), -2);
+	EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 2);
+	EXPECT_TRUE(cx.get_variable("y").is_f64());
+	EXPECT_EQ(cx.find_variable("x")->type, VariableType::I64);
+	EXPECT_EQ(cx.find_variable("y")->type, VariableType::F64);
 
-	auto text = calc(&cx, R"(y = "old"; x = y; y = "new"; x)");
+	auto text = calc(&cx, R"(auto a = "old", b = a; a = "new"; b)");
 	ASSERT_FALSE(cx.has_error()) << cx.what_error();
 	ASSERT_TRUE(text.is_string());
 	EXPECT_EQ(text.to_stdstring(), "old");
-	EXPECT_EQ(cx.get_variable("y").to_stdstring(), "new");
+	EXPECT_EQ(cx.get_variable("a").to_stdstring(), "new");
 }
 
 TEST(Calc, FunctionArgumentSideEffects)
@@ -1716,15 +1726,145 @@ TEST(Calc, InitializeFromVariable)
 TEST(Calc, AutoReassignment)
 {
 	Context cx;
-	calc(&cx, "auto x, y = 1; x = 42; y = 2.5; i64 fixed = x;");
-	ASSERT_FALSE(cx.has_error()) << cx.what_error();
-	EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 42);
-	EXPECT_EQ(cx.get_variable("y").to_f64(&cx), 2.5);
-	calc(&cx, R"(x = "abc"; y = x; fixed = 3.5;)");
-	ASSERT_FALSE(cx.has_error()) << cx.what_error();
-	EXPECT_EQ(cx.get_variable("y").to_stdstring(), "abc");
-	EXPECT_TRUE(cx.get_variable("fixed").is_i64());
-	EXPECT_EQ(cx.get_variable("fixed").to_i64(&cx), 3);
+	calc(&cx, R"(
+		auto x = 42, y = 2.5, flag = x > y, text = "abc", view = text[1..];
+		x = y; y = x; flag = text; text = flag; view = text;
+	)");
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	EXPECT_EQ(cx.find_variable("x")->type, VariableType::I64);
+	EXPECT_EQ(cx.find_variable("y")->type, VariableType::F64);
+	EXPECT_EQ(cx.find_variable("flag")->type, VariableType::Bool);
+	EXPECT_EQ(cx.find_variable("text")->type, VariableType::String);
+	EXPECT_EQ(cx.find_variable("view")->type, VariableType::StringView);
+	EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 2);
+	EXPECT_DOUBLE_EQ(cx.get_variable("y").to_f64(&cx), 2.0);
+	EXPECT_TRUE(cx.get_variable("flag").is_bool());
+	EXPECT_TRUE(cx.get_variable("text").is_string());
+	EXPECT_TRUE(cx.get_variable("view").is_strview());
+	EXPECT_EQ(cx.get_variable("view").to_stdstring(), "true");
+}
+
+TEST(Calc, AutoRequiresInitializer)
+{
+	for (auto source : {"auto x;", "auto x, y=1;", "auto x=1, y;", "if(false) { auto x; }",
+						"func void f() { auto x; }"}) {
+		Context cx;
+		calc(&cx, std::string("i64 before=1; ") + source);
+		EXPECT_NE(cx.what_error().find("Expected initializer"), std::string::npos) << source;
+		EXPECT_TRUE(cx.variables.empty());
+	}
+	for (auto source : {"auto x=missing;", "auto x=1/0;", "func void f() {} auto x=f();"}) {
+		Context cx;
+		calc(&cx, source);
+		EXPECT_TRUE(cx.has_error()) << source;
+		EXPECT_FALSE(cx.find_variable("x"));
+	}
+	Context cx;
+	cx.set_auto_variable("none", Variant{});
+	EXPECT_TRUE(cx.has_error());
+	EXPECT_FALSE(cx.find_variable("none"));
+}
+
+TEST(Calc, AutoInferredPerExecution)
+{
+	Context cx;
+	auto result = calc(&cx, R"(
+		func string run(bool numeric) {
+			auto x = numeric ? 1 : "abc";
+			x = 2.75;
+			return x;
+		}
+		run(true) + "/" + run(false);
+	)");
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	EXPECT_EQ(result.to_stdstring(), "2/2.750000");
+}
+
+TEST(Calc, AutoAssignmentResults)
+{
+	Context cx;
+	calc(&cx, R"(
+		auto i = 10, b = false;
+		auto product = (i *= 1.9);
+		auto truncated = (i = -1.9);
+		auto chain = (b = i = 0.5);
+	)");
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	EXPECT_TRUE(cx.get_variable("product").is_i64());
+	EXPECT_EQ(cx.get_variable("product").to_i64(&cx), 19);
+	EXPECT_EQ(cx.get_variable("truncated").to_i64(&cx), -1);
+	EXPECT_TRUE(cx.get_variable("chain").is_bool());
+	EXPECT_EQ(cx.get_variable("chain").to_stdstring(), "false");
+	EXPECT_EQ(cx.get_variable("i").to_i64(&cx), 0);
+}
+
+TEST(Calc, AutoConversionFailures)
+{
+	for (auto source : {R"(auto x=7; x="abc";)", "auto x=7; x=NaN;", "auto x=7; x=Infinity;",
+						"auto x=7; x=0x7fffffffffffffff+1;", "auto x=7; x=1e30;",
+						R"(auto x=7; x="9x"[..];)"}) {
+		Context cx;
+		calc(&cx, std::string(source) + " x=0;");
+		ASSERT_TRUE(cx.has_error()) << source;
+		EXPECT_TRUE(cx.get_variable("x").is_i64());
+		EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 7);
+	}
+	Context cx;
+	calc(&cx, R"(auto x="abc"[1..], n=0; x=(n+=1); n=99;)");
+	ASSERT_TRUE(cx.has_error());
+	EXPECT_EQ(cx.get_variable("n").to_i64(&cx), 1);
+	EXPECT_TRUE(cx.get_variable("x").is_strview());
+	EXPECT_EQ(cx.get_variable("x").to_stdstring(), "bc");
+}
+
+TEST(Calc, AutoTruthConversions)
+{
+	for (auto [expr, expected] : std::vector<std::pair<std::string, bool>>{
+		{"0", false}, {"0.0", false}, {"-0.0", false}, {R"("")", false}, {R"("abc"[0..0])", false},
+		{"1", true}, {"-1.9", true}, {"NaN", true}, {"Infinity", true}, {"-Infinity", true},
+		{R"("false")", true}, {R"("0"[..])", true}, {R"("\u0000")", true}}) {
+		SCOPED_TRACE(expr);
+		Context cx;
+		calc(&cx, "auto b=false, x=" + expr + "; b=x; auto i=0, f=0.0; i=b; f=b;");
+		ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+		ASSERT_TRUE(cx.get_variable("b").is_bool());
+		EXPECT_EQ(std::get<bool>(cx.get_variable("b").value), expected);
+		EXPECT_EQ(cx.get_variable("i").to_i64(&cx), expected ? 1 : 0);
+		EXPECT_EQ(cx.get_variable("f").to_f64(&cx), expected ? 1.0 : 0.0);
+	}
+}
+
+TEST(Calc, AutoTextAndNumericConversions)
+{
+	Context cx;
+	calc(&cx, R"(
+		auto i=0, f=0.0, text="42", view="x2.5y"[1..4];
+		i=text; f=view; text=view;
+		auto rounded=0.0; rounded=9007199254740993;
+		auto comparison = (i == 42);
+		auto printed = ""; printed = comparison;
+		comparison = 0;
+	)");
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	EXPECT_EQ(cx.get_variable("i").to_i64(&cx), 42);
+	EXPECT_EQ(cx.get_variable("f").to_f64(&cx), 2.5);
+	EXPECT_TRUE(cx.get_variable("text").is_string());
+	EXPECT_EQ(cx.get_variable("text").to_stdstring(), "2.5");
+	EXPECT_EQ(cx.get_variable("rounded").to_f64(&cx), 9007199254740992.0);
+	EXPECT_EQ(cx.get_variable("printed").to_stdstring(), "true");
+	ASSERT_TRUE(cx.get_variable("comparison").is_bool());
+	EXPECT_FALSE(std::get<bool>(cx.get_variable("comparison").value));
+}
+
+TEST(Calc, AutoViewRejectsNonText)
+{
+	for (std::string source : {"false", "1", "1.5"}) {
+		Context cx;
+		calc(&cx, "auto v=\"abc\"[..], x=" + source + "; v=x;");
+		EXPECT_TRUE(cx.has_error()) << source;
+		EXPECT_TRUE(cx.get_variable("v").is_strview());
+		EXPECT_EQ(cx.get_variable("v").to_stdstring(), "abc");
+	}
 }
 
 TEST(Calc, InvalidFloatText)

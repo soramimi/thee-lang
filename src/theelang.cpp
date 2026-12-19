@@ -90,19 +90,27 @@ std::string Context::what_error() const
 	return {};
 }
 
+static std::optional<VariableType> infer_type(Context *cx, const Variant &value)
+{
+	if (value.is_bool()) return VariableType::Bool;
+	if (value.is_i64()) return VariableType::I64;
+	if (value.is_f64()) return VariableType::F64;
+	if (value.is_string()) return VariableType::String;
+	if (value.is_strview()) return VariableType::StringView;
+	cx->push_error("Cannot infer variable type without a value");
+	return std::nullopt;
+}
+
 void Context::set_variable(std::string_view name, const Variant &value)
 {
-	auto type = value.is_bool() ? VariableType::Bool :
-				value.is_i64() ? VariableType::I64 :
-				value.is_f64() ? VariableType::F64 :
-				value.is_string() ? VariableType::String :
-				value.is_strview() ? VariableType::StringView : VariableType::Auto;
-	variables[std::string(name)] = std::make_shared<Variable>(Variable{type, value});
+	auto type = infer_type(this, value);
+	if (!type) return;
+	variables[std::string(name)] = std::make_shared<Variable>(Variable{*type, value});
 }
 
 void Context::set_auto_variable(std::string_view name, const Variant &value)
 {
-	variables[std::string(name)] = std::make_shared<Variable>(Variable{VariableType::Auto, value});
+	if (value.validate_text(this)) set_variable(name, value);
 }
 
 Variant Context::get_variable(std::string_view name) const
@@ -1221,6 +1229,9 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 				s.remove_prefix(n);
 
 				initial = expr;
+			} else if (def->type == VariableType::Auto) {
+				cx->push_error("Expected initializer for auto variable: " + std::string(name));
+				return 0;
 			}
 
 			def->value = std::make_shared<Variant>(std::move(initial));
@@ -1365,8 +1376,6 @@ std::optional<Variant> convert_value(Context *cx, VariableType type, const Varia
 		} else {
 			cx->push_error("Cannot convert to strview: expected string or strview");
 		}
-	} else if (type == VariableType::Auto) {
-		result = value;
 	} else {
 		cx->push_error("Invalid variable type");
 	}
@@ -1501,6 +1510,18 @@ static Variant eval_subscript(Context *cx, const Variant &source, const Subscrip
 	return view.slice(start, stop);
 }
 
+template<class T>
+static std::optional<bool> compare_values(const Operator &op, T x, T y)
+{
+	if (op == op_eq) return x == y;
+	if (op == op_ne) return x != y;
+	if (op == op_lt) return x < y;
+	if (op == op_le) return x <= y;
+	if (op == op_gt) return x > y;
+	if (op == op_ge) return x >= y;
+	return std::nullopt;
+}
+
 EvalStatus eval_statement(Context *cx, const Statement &st, Variant *left)
 {
 	struct RestoreLocation {
@@ -1562,9 +1583,16 @@ EvalStatus eval_statement(Context *cx, const Statement &st, Variant *left)
 			}
 			Variant v = rvalue(cx, *def->value);
 			if (cx->has_error()) return Error;
-			auto converted = convert_value(cx, def->type, v);
+			// Infer per execution. A shared declaration can initialize different calls.
+			auto type = def->type;
+			if (type == VariableType::Auto) {
+				auto inferred = infer_type(cx, v);
+				if (!inferred) return Error;
+				type = *inferred;
+			}
+			auto converted = convert_value(cx, type, v);
 			if (!converted) return Error;
-			cx->current_scope()[def->name] = std::make_shared<Variable>(Variable{def->type, *converted});
+			cx->current_scope()[def->name] = std::make_shared<Variable>(Variable{type, *converted});
 			continue;
 		}
 		if (f.op == op_subscript) {
@@ -1711,7 +1739,9 @@ EvalStatus eval_statement(Context *cx, const Statement &st, Variant *left)
 			auto rhs = right.to_strview();
 			auto x = left->is_monostate() ? std::string_view{} : *lhs.bytes();
 			auto y = *rhs.bytes();
-			if (op == op_add) {
+			if (auto comparison = compare_values(op, x, y)) {
+				left->value = *comparison;
+			} else if (op == op_add) {
 				std::string joined;
 				joined.reserve(x.size() + y.size());
 				joined.append(x).append(y);
@@ -1724,22 +1754,14 @@ EvalStatus eval_statement(Context *cx, const Statement &st, Variant *left)
 				return Error;
 			} else if (op == op_div) {
 				left->value = joinpath(x, y);
-			} else if (op == op_eq) {
-				left->value = int64_t(x == y);
-			} else if (op == op_ne) {
-				left->value = int64_t(x != y);
-			} else if (op == op_lt) {
-				left->value = int64_t(x < y);
-			} else if (op == op_le) {
-				left->value = int64_t(x <= y);
-			} else if (op == op_gt) {
-				left->value = int64_t(x > y);
-			} else if (op == op_ge) {
-				left->value = int64_t(x >= y);
 			}
 		} else if ((left->is_monostate() || left->is_i64()) && right.is_i64()) {
 			int64_t x = rvalue(cx, *left).to_i64(cx);
 			int64_t y = rvalue(cx, right).to_i64(cx);
+			if (auto comparison = compare_values(op, x, y)) {
+				left->value = *comparison;
+				continue;
+			}
 			int64_t result = 0;
 			if (op == op_add) {
 				if (!checked_add(x, y, &result)) {
@@ -1766,24 +1788,14 @@ EvalStatus eval_statement(Context *cx, const Statement &st, Variant *left)
 					return Error;
 				}
 				result = op == op_mod ? x % y : x / y;
-			} else if (op == op_eq) {
-				result = (x == y) ? 1 : 0;
-			} else if (op == op_ne) {
-				result = (x != y) ? 1 : 0;
-			} else if (op == op_lt) {
-				result = (x < y) ? 1 : 0;
-			} else if (op == op_le) {
-				result = (x <= y) ? 1 : 0;
-			} else if (op == op_gt) {
-				result = (x > y) ? 1 : 0;
-			} else if (op == op_ge) {
-				result = (x >= y) ? 1 : 0;
 			}
 			left->value = result;
 		} else if ((left->is_monostate() || left->is_f64() || left->is_i64()) && (right.is_f64() || right.is_i64())) {
 			double x = rvalue(cx, *left).to_f64(cx);
 			double y = rvalue(cx, right).to_f64(cx);
-			if (std::isnan(x) || std::isnan(y)) {
+			if (auto comparison = compare_values(op, x, y)) {
+				left->value = *comparison;
+			} else if (std::isnan(x) || std::isnan(y)) {
 				left->value = std::nan("");
 			} else if (op == op_add) {
 				left->value = x + y;
@@ -1797,18 +1809,6 @@ EvalStatus eval_statement(Context *cx, const Statement &st, Variant *left)
 					return Error;
 				}
 				left->value = x / y;
-			} else if (op == op_eq) {
-				left->value = (x == y) ? 1 : 0;
-			} else if (op == op_ne) {
-				left->value = (x != y) ? 1 : 0;
-			} else if (op == op_lt) {
-				left->value = (x < y) ? 1 : 0;
-			} else if (op == op_le) {
-				left->value = (x <= y) ? 1 : 0;
-			} else if (op == op_gt) {
-				left->value = (x > y) ? 1 : 0;
-			} else if (op == op_ge) {
-				left->value = (x >= y) ? 1 : 0;
 			}
 		} else if (left->is_monostate() && right.is_monostate()) {
 			// nop
