@@ -24,7 +24,8 @@
 ## P1　データ型と実用的なプログラム
 
 - [ ] 配列型
-- [ ] `strview` を活用した文字列操作関数 `len()`、`find()`、`replace()`、`split()`、`trim()`
+- [x] `string` と `strview` の添字・範囲指定 `[]` とバイト長を返す `len()`
+- [ ] `strview` を活用した文字列操作関数 `find()`、`replace()`、`split()`、`trim()`
 - [ ] 連想配列
 - [ ] 範囲指定と `foreach` ループ
 - [ ] 列挙型 `enum`

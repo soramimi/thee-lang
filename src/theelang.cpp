@@ -7,7 +7,8 @@ namespace theelang {
 std::unordered_map<std::string_view, function_t> const builtin_function_map = {
 { fn_sqrt, lib_math_sqrt },
 { fn_hypot, lib_math_hypot },
-{ fn_slice, lib_std_slice},
+{ fn_len, lib_std_len },
+{ fn_slice, lib_std_slice },
 { fn_print, lib_std_print },
 { fn_println, lib_std_println },
 { fn_eprint, lib_std_eprint },
@@ -288,7 +289,7 @@ bool validate_number(const char *start, const char *end, const char **out_end)
 	} else {
 		return false;
 	}
-	if (p < end && *p == '.') {
+	if (p < end && *p == '.' && (p + 1 == end || p[1] != '.')) {
 		p++;
 		if (p >= end || !std::isdigit(static_cast<unsigned char>(*p))) {
 			return false;
@@ -576,7 +577,7 @@ bool accept_next_char(Context *cx, std::string_view *s, char c)
 	return false;
 }
 
-int parse_factor(Context *cx, std::string_view s, Variant *var)
+static int parse_primary(Context *cx, std::string_view s, Variant *var)
 {
 	char const *head = s.data();
 	auto Done = [&](){
@@ -747,6 +748,55 @@ int parse_factor(Context *cx, std::string_view s, Variant *var)
 		cx->push_error("Unexpected token");
 	}
 	return 0;
+}
+
+// Parse the contents after '['. Only '..' permits omitted bounds.
+static bool parse_subscript(Context *cx, std::string_view &s, Subscript &sub)
+{
+	auto expression = [&](std::optional<Statement> &out) {
+		int n = parse_formula(cx, s, 0, &out.emplace());
+		if (cx->has_error() || n == 0) return false;
+		s.remove_prefix(n);
+		return true;
+	};
+	s.remove_prefix(parse_space(cx, s));
+	if (cx->has_error()) return false;
+	if (s.substr(0, 2) != ".." && !expression(sub.start)) return false;
+	if (s.substr(0, 2) == "..") {
+		sub.kind = Subscript::Kind::Range;
+		s.remove_prefix(2);
+		if (accept_next_char(cx, &s, ']')) return true;
+		if (!expression(sub.end_or_length)) return false;
+	} else if (accept_next_char(cx, &s, ',')) {
+		sub.kind = Subscript::Kind::Length;
+		if (!expression(sub.end_or_length)) return false;
+	}
+	if (accept_next_char(cx, &s, ']')) return true;
+	cx->push_error("Expected ']' after subscript");
+	return false;
+}
+
+int parse_factor(Context *cx, std::string_view s, Variant *var)
+{
+	auto location = cx->location;
+	int n = parse_primary(cx, s, var);
+	if (cx->has_error() || !n) return 0;
+	auto rest = s.substr(n);
+	std::shared_ptr<Statement> chain;
+	while (accept_next_char(cx, &rest, '[')) {
+		auto bracket = cx->location;
+		auto sub = std::make_shared<Subscript>();
+		if (!parse_subscript(cx, rest, *sub)) return 0;
+		if (!chain) {
+			chain = std::make_shared<Statement>();
+			chain->instructions.emplace_back(Operator(op_add, 9), std::move(*var), location);
+		}
+		chain->instructions.emplace_back(Operator(op_subscript, 12), Variant{}, bracket);
+		chain->instructions.back().control_flow = std::move(sub);
+		n = int(s.size() - rest.size());
+	}
+	if (chain) *var = std::move(chain);
+	return n;
 }
 
 int parse_binary_operator(Context *cx, std::string_view s, Operator *op_out)
@@ -1404,6 +1454,53 @@ EvalStatus eval_loop(Context *cx, const Block &condition, const Block &body, boo
 	}
 }
 
+static Variant eval_subscript(Context *cx, const Variant &source, const Subscript &sub)
+{
+	// Pin the original storage before an index expression can reassign the source.
+	auto view = rvalue(cx, source).to_strview();
+	if (cx->has_error()) return {};
+	if (!view) {
+		cx->push_error("Subscript requires a string or strview");
+		return {};
+	}
+	auto bytes = *view.bytes();
+	auto bound = [&](const Statement &expr, const char *name) -> std::optional<int64_t> {
+		auto value = eval_argument(cx, expr);
+		if (cx->has_error()) return std::nullopt;
+		cx->location = expr.instructions.front().location;
+		if (!value.is_i64()) {
+			cx->push_error(std::string(name) + " must be i64");
+			return std::nullopt;
+		}
+		auto index = std::get<int64_t>(value.value);
+		if (index < 0 && sub.kind != Subscript::Kind::Index) {
+			cx->push_error(std::string(name) + " must be non-negative");
+			return std::nullopt;
+		}
+		return index;
+	};
+	size_t start = 0;
+	if (sub.start) {
+		auto first = bound(*sub.start, sub.kind == Subscript::Kind::Index ? "Index" : "Start");
+		if (!first) return {};
+		if (sub.kind == Subscript::Kind::Index) {
+			if (*first < 0 || uint64_t(*first) >= bytes.size()) return int64_t{0};
+			return int64_t(static_cast<unsigned char>(bytes[size_t(*first)]));
+		}
+		start = std::min<uint64_t>(*first, bytes.size());
+	}
+	size_t stop = bytes.size();
+	if (sub.end_or_length) {
+		bool length = sub.kind == Subscript::Kind::Length;
+		auto second = bound(*sub.end_or_length, length ? "Length" : "Stop");
+		if (!second) return {};
+		// Clamp before adding so even INT64_MAX cannot overflow.
+		size_t base = length ? start : 0;
+		stop = base + std::min<uint64_t>(*second, bytes.size() - base);
+	}
+	return view.slice(start, stop);
+}
+
 EvalStatus eval_statement(Context *cx, const Statement &st, Variant *left)
 {
 	struct RestoreLocation {
@@ -1468,6 +1565,12 @@ EvalStatus eval_statement(Context *cx, const Statement &st, Variant *left)
 			auto converted = convert_value(cx, def->type, v);
 			if (!converted) return Error;
 			cx->current_scope()[def->name] = std::make_shared<Variable>(Variable{def->type, *converted});
+			continue;
+		}
+		if (f.op == op_subscript) {
+			auto const &sub = std::get<std::shared_ptr<Subscript>>(f.control_flow);
+			*left = eval_subscript(cx, *left, *sub);
+			if (cx->has_error()) return Error;
 			continue;
 		}
 		if (f.op == op_conditional) {

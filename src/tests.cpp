@@ -406,6 +406,109 @@ TEST(Calc, ContinueErrors)
 	}
 }
 
+TEST(Calc, StringIndexAndLength)
+{
+	for (auto [expr, expected] : std::vector<std::pair<std::string, int64_t>>{
+		{"s[0]", 65}, {"s[1]", 227}, {"s[2]", 129}, {"s[3]", 130}, {"s[4]", 66},
+		{"s[-1]", 0}, {"s[5]", 0}, {"s[-9223372036854775808]", 0},
+		{"s[9223372036854775807]", 0}, {"s[1..4][0]", 227}, {"s[1..4][3]", 0},
+		{"len(s)", 5}, {"len(s[1..4])", 3}, {"len(s[2,0])", 0}, {"s[len(s)-1]", 66},
+		{R"("a\u0000b"[1])", 0}, {R"(len("a\u0000b"))", 3}, {R"(""[0])", 0},
+		{R"(len(""))", 0}, {R"(-"abc"[1])", -98}, {R"(("ab"+"cd")[2]+1)", 100},
+		{"slice(s,1,4)[2]", 130}, {"s[true ? 0 : 1]", 65}, {"s[s[4]-66]", 65}}) {
+		SCOPED_TRACE(expr);
+		Context cx;
+		auto result = calc(&cx, R"(string s="AあB"; )" + expr);
+		ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+		ASSERT_TRUE(result.is_i64());
+		EXPECT_EQ(result.to_i64(&cx), expected);
+	}
+}
+
+TEST(Calc, StringSubscriptRanges)
+{
+	for (auto [suffix, expected] : std::vector<std::pair<std::string, std::string>>{
+		{"[1..4]", "bcd"}, {"[1 .. 4]", "bcd"}, {"[1.. 4]", "bcd"}, {"[1 ..4]", "bcd"},
+		{"[1,3]", "bcd"}, {"[2..2]", ""}, {"[4..2]", ""}, {"[2..99]", "cdef"},
+		{"[99..100]", ""}, {"[2,0]", ""}, {"[2,99]", "cdef"}, {"[99,1]", ""},
+		{"[..3]", "abc"}, {"[2..]", "cdef"}, {"[..]", "abcdef"}, {"[1..5][1..3]", "cd"},
+		{"[2,9223372036854775807]", "cdef"}, {"[9223372036854775807,9223372036854775807]", ""},
+		{" [ /* x */ 1+1 .. len(s)-1 ]", "cde"}, {"[0x1..0x4]", "bcd"},
+		{"[add(0,1),add(1,2)]", "bcd"}, {"[add(0,1)..add(2,2)]", "bcd"}}) {
+		SCOPED_TRACE(suffix);
+		Context cx;
+		auto result = calc(&cx, R"(func i64 add(i64 a,i64 b){return a+b;} strview s="abcdef"; s)" + suffix);
+		ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+		ASSERT_TRUE(result.is_strview());
+		EXPECT_EQ(result.to_stdstring(), expected);
+	}
+	EXPECT_EQ(calc_string(R"("AあB"[1..2])"), std::string("あ", 1));
+	EXPECT_EQ(calc_string(R"("a\u0000b"[1,2])"), std::string("\0b", 2));
+}
+
+TEST(Calc, SubscriptLifetimeAndOrder)
+{
+	Variant result;
+	{
+		Context cx;
+		result = calc(&cx, R"(
+			i64 calls=0, i=0;
+			string s="abcdef";
+			func string get() { calls+=1; return s; }
+			func i64 next() { s="xyz"; return i+=1; }
+			auto saved=s;
+			get()[next(),next()][1..];
+		)");
+		ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+		ASSERT_TRUE(result.is_strview());
+		auto saved = cx.get_variable("saved").to_strview();
+		EXPECT_EQ(result.to_strview().bytes()->data(), saved.bytes()->data()+2);
+		EXPECT_EQ(cx.get_variable("s").to_stdstring(), "xyz");
+		EXPECT_EQ(cx.get_variable("calls").to_i64(&cx), 1);
+		EXPECT_EQ(cx.get_variable("i").to_i64(&cx), 2);
+	}
+	EXPECT_EQ(result.to_stdstring(), "c");
+	EXPECT_EQ(calc_string(R"(i64 i=0; "abcd"[i+=1..i+=1])"), "b");
+	EXPECT_EQ(calc_i64(R"(i64 n=0; false && "abc"[n+=1]; true ? n : len(42);)"), 0);
+}
+
+TEST(Calc, SubscriptAndLengthErrors)
+{
+	for (auto expr : {"s[]", "s[,2]", "s[2,]", "s[,]", "s[1", "s[1..2", "s[1,2,3]",
+					  "s[1...3]", "s[1..2..3]", "s[1..2,1]", "s[1.5]", "s[true]", "s[\"2\"]",
+					  "s[1..2.5]", "s[0,false]", "s[-1..]", "s[..-1]", "s[-1,2]", "s[3,-1]",
+					  "s[1/0]", "s[missing]", "s[0][0]", "s[1]=65", "s[1..2]=s", "s[0]+=1",
+					  "s[1,2]/=s", "len()", "len(42)", "len(s,s)", "len(missing)"}) {
+		SCOPED_TRACE(expr);
+		Context cx;
+		cx.set_variable("s", std::string("abc"));
+		calc(&cx, expr);
+		EXPECT_TRUE(cx.has_error());
+		EXPECT_EQ(cx.get_variable("s").to_stdstring(), "abc");
+	}
+	for (auto expr : {"42[i=1]", "s[-1,i=1]", "s[false..i=1]", "s[1/0,i=1]", "len(i=1,s)", "s[0]=(i=1)"}) {
+		Context cx;
+		calc(&cx, std::string(R"(i64 i=0; string s="abc"; )") + expr + "; i=2;");
+		EXPECT_TRUE(cx.has_error()) << expr;
+		EXPECT_EQ(cx.get_variable("i").to_i64(&cx), 0) << expr;
+	}
+}
+
+TEST(Calc, SubscriptDiagnostics)
+{
+	for (auto [source, expected] : std::vector<std::pair<std::string, std::string>>{
+		{"s[true]", "2:3: Index must be i64"},
+		{"s[-1..]", "2:3: Start must be non-negative"},
+		{"s[1..-2]", "2:6: Stop must be non-negative"},
+		{"s[1, -2]", "2:6: Length must be non-negative"},
+		{"s[1/0]", "2:4: Division by zero"},
+		{"s[1", "2:4: Expected ']' after subscript"}}) {
+		Context cx;
+		calc(&cx, "string s=\"abc\";\n" + source);
+		EXPECT_EQ(cx.diagnostic(), expected) << source;
+	}
+}
+
 TEST(Calc, Double)
 {
 	EXPECT_EQ(calc_f64("42"), 42);
@@ -531,7 +634,8 @@ TEST(Calc, StrviewBounds)
 		Context conversion;
 		EXPECT_FALSE(convert_value(&conversion, VariableType::String, bad));
 		EXPECT_EQ(conversion.what_error(), "Invalid strview");
-		for (auto code : {"slice(bad, println(1), 2)", "println(bad)", "printf(bad)",
+		for (auto code : {"slice(bad, println(1), 2)", "bad[println(1)]", "len(bad)",
+						  "println(bad)", "printf(bad)",
 						  "string x = bad;", R"("a" + bad)", "bad"}) {
 			SCOPED_TRACE(code);
 			Context cx;
@@ -1811,7 +1915,7 @@ TEST(Calc, UserFunctionDepthAfterError)
 
 TEST(Calc, FunctionRegistration)
 {
-	for (auto source : {"func void if() {}", "func void sqrt() {}", "func void slice() {}", "func void old() {}",
+	for (auto source : {"func void if() {}", "func void sqrt() {}", "func void slice() {}", "func void len() {}", "func void old() {}",
 						"func void pending() {}", "func void outer() { func void inner() {} }"}) {
 		Context cx;
 		calc(&cx, "i64 x = 0; func void old() { x = 1; }");

@@ -287,6 +287,7 @@ int parse_symbol(Context *cx, std::string_view s, std::string_view *out);
 int parse_string(Context *cx, char const *begin, char const *end, std::string *out);
 
 
+static constexpr std::string_view op_subscript = "[]";
 static constexpr std::string_view op_conditional = "?";
 static constexpr std::string_view op_not = "!";
 static constexpr std::string_view op_and = "&&";
@@ -342,6 +343,7 @@ bool is_reserved_name(std::string_view name);
 
 static constexpr std::string_view fn_sqrt = "sqrt";
 static constexpr std::string_view fn_hypot = "hypot";
+static constexpr std::string_view fn_len = "len";
 static constexpr std::string_view fn_slice = "slice";
 static constexpr std::string_view fn_print = "print";
 static constexpr std::string_view fn_println = "println";
@@ -422,6 +424,7 @@ public:
 };
 
 struct ConditionalExpression;
+struct Subscript;
 
 class Statement {
 private:
@@ -430,7 +433,7 @@ public:
 		SourceLocation location;
 		Operator op;
 		Variant operand;
-		std::variant<std::monostate, VariableType, std::shared_ptr<ControlFlowIf>, std::shared_ptr<ControlFlowFor>, std::shared_ptr<ControlFlowWhile>, std::shared_ptr<ControlFlowDoWhile>, std::shared_ptr<ConditionalExpression>> control_flow;
+		std::variant<std::monostate, VariableType, std::shared_ptr<ControlFlowIf>, std::shared_ptr<ControlFlowFor>, std::shared_ptr<ControlFlowWhile>, std::shared_ptr<ControlFlowDoWhile>, std::shared_ptr<ConditionalExpression>, std::shared_ptr<Subscript>> control_flow;
 		Instruction() = default;
 		Instruction(Operator op, Variant operand, SourceLocation loc)
 			: location(loc), op(op)
@@ -438,6 +441,13 @@ public:
 		{}
 	};
 	std::vector<Instruction> instructions;
+};
+
+struct Subscript {
+	enum class Kind { Index, Range, Length };
+	Kind kind = Kind::Index;
+	std::optional<Statement> start;
+	std::optional<Statement> end_or_length;
 };
 
 struct ConditionalExpression {

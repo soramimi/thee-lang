@@ -58,6 +58,26 @@ std::string sprint_(Context *cx, const std::vector<Statement> &args, bool ln)
 	return line;
 }
 
+Variant lib_std_len(Context *cx, const std::vector<Statement> &args)
+{
+	if (args.size() != 1) {
+		cx->push_error("len() takes exactly one argument");
+		return {};
+	}
+	auto view = require_strview_argument(cx, args.front());
+	if (cx->has_error()) return {};
+	if (!view) {
+		cx->push_error("len() requires a string or strview");
+		return {};
+	}
+	auto size = view->bytes()->size();
+	if (size > std::numeric_limits<int64_t>::max()) {
+		cx->push_error("String length exceeds i64 range");
+		return {};
+	}
+	return static_cast<int64_t>(size);
+}
+
 Variant lib_std_slice(Context *cx, const std::vector<Statement> &args)
 {
 	if (args.size() != 3) {
