@@ -551,7 +551,7 @@ bool is_reserved_name(std::string_view name)
 
 Variant eval_argument(Context *cx, const Statement &arg)
 {
-	auto [status, value] = eval(cx, arg);
+	auto [status, value] = eval_block(cx, arg);
 	return status == Error ? Variant{} : rvalue(cx, value);
 }
 
@@ -1260,7 +1260,7 @@ Variant rvalue(Context *cx, const Variant &v)
 {
 	if (auto p = std::get_if<std::shared_ptr<Statement>>(&v.value)) {
 		Variant ret;
-		if (eval2(cx, *p->get(), &ret) == Error) return {};
+		if (eval_statement(cx, *p->get(), &ret) == Error) return {};
 		return rvalue(cx, ret);
 	}
 	Variant result;
@@ -1327,7 +1327,7 @@ std::optional<Variant> convert_value(Context *cx, VariableType type, const Varia
 EvalStatus eval_body(Context *cx, const Block &body, Variant *result)
 {
 	cx->local_scopes.emplace_back();
-	auto [status, value] = eval(cx, body);
+	auto [status, value] = eval_block(cx, body);
 	cx->local_scopes.pop_back();
 	if (status == Return) *result = std::move(value);
 	return status;
@@ -1370,7 +1370,7 @@ EvalStatus call_user_function(Context *cx, const Function &function, const CallF
 	FunctionFrame frame(*cx, call);
 	cx->local_scopes.push_back(std::move(parameters));
 	*result = {};
-	auto [status, value] = eval(cx, *function.block);
+	auto [status, value] = eval_block(cx, *function.block);
 	if (status == Error) return Error;
 	if (function.return_type) {
 		if (status != Return) {
@@ -1387,7 +1387,7 @@ EvalStatus eval_loop(Context *cx, const Block &condition, const Block &body, boo
 {
 	while (true) {
 		if (!run_first) {
-			auto [status, value] = eval(cx, condition);
+			auto [status, value] = eval_block(cx, condition);
 			if (status == Error) return Error;
 			bool proceed = boolean_cast(cx, value);
 			if (cx->has_error()) return Error;
@@ -1400,11 +1400,11 @@ EvalStatus eval_loop(Context *cx, const Block &condition, const Block &body, boo
 		if (status == Break) return Normal;
 		// Continue still runs the for update before the next condition check.
 		if (status != Normal && status != Continue) return status;
-		if (update && std::get<0>(eval(cx, *update)) == Error) return Error;
+		if (update && std::get<0>(eval_block(cx, *update)) == Error) return Error;
 	}
 }
 
-EvalStatus eval2(Context *cx, const Statement &st, Variant *left)
+EvalStatus eval_statement(Context *cx, const Statement &st, Variant *left)
 {
 	struct RestoreLocation {
 		Context *cx;
@@ -1440,7 +1440,7 @@ EvalStatus eval2(Context *cx, const Statement &st, Variant *left)
 		}
 		if (f.op == kw_for) {
 			auto const &loop = std::get<std::shared_ptr<ControlFlowFor>>(f.control_flow);
-			if (loop->init_expr && std::get<0>(eval(cx, *loop->init_expr)) == Error) return Error;
+			if (loop->init_expr && std::get<0>(eval_block(cx, *loop->init_expr)) == Error) return Error;
 			return eval_loop(cx, *loop->cond_expr, *loop->body_block, false, left, loop->update_expr.get());
 		}
 		if (f.op == kw_while) {
@@ -1514,7 +1514,7 @@ EvalStatus eval2(Context *cx, const Statement &st, Variant *left)
 		}
 		Variant right = f.operand;
 		if (std::shared_ptr<Statement> const *p = std::get_if<std::shared_ptr<Statement>>(&right.value)) {
-			auto [stat, val] = eval(cx, *p->get());
+			auto [stat, val] = eval_block(cx, *p->get());
 			if (stat == Error) return Error;
 			right = val;
 		} else if (std::shared_ptr<CallFunction> const *p = std::get_if<std::shared_ptr<CallFunction>>(&right.value)) {
@@ -1734,12 +1734,12 @@ EvalStatus eval2(Context *cx, const Statement &st, Variant *left)
 	return Normal;
 }
 
-std::tuple<EvalStatus, Variant> eval(Context *cx, const Block &block)
+std::tuple<EvalStatus, Variant> eval_block(Context *cx, const Block &block)
 {
 	Variant left;
 	for (Statement const &st : block.statements) {
 		left = {};
-		auto status = eval2(cx, st, &left);
+		auto status = eval_statement(cx, st, &left);
 		if (cx->has_error()) return {Error, {}};
 		if (status != Normal) {
 			return {status, left};
@@ -1863,7 +1863,7 @@ Variant calc(Context *cx, std::string_view s)
 	}
 	// Publish definitions only after the whole input parses, before any forward call.
 	cx->functions.merge(definitions);
-	auto [stat, val] = eval(cx, block);
+	auto [stat, val] = eval_block(cx, block);
 	return stat == Error ? Variant{} : rvalue(cx, val);
 }
 

@@ -462,7 +462,7 @@ enum EvalStatus {
 	Continue,
 	Error,
 };
-std::tuple<EvalStatus, Variant> eval(Context *cx, Block const &block);
+std::tuple<EvalStatus, Variant> eval_block(Context *cx, Block const &block);
 
 Variant rvalue(Context *cx, Variant const &v);
 
@@ -502,7 +502,7 @@ int parse_block(Context *cx, std::string_view s, Block *block);
 
 std::shared_ptr<Block> require_block(Context *cx, std::string_view *s);
 
-EvalStatus eval2(Context *cx, Statement const &st, Variant *left);
+EvalStatus eval_statement(Context *cx, Statement const &st, Variant *left);
 
 Variant rvalue(Context *cx, Variant const &v);
 
@@ -540,9 +540,9 @@ public:
 
 EvalStatus eval_loop(Context *cx, Block const &condition, Block const &body, bool run_first, Variant *result, Block const *update = nullptr);
 
-// EvalStatus eval2(Context *cx, Statement const &st, Variant *left);
+// EvalStatus eval_statement(Context *cx, Statement const &st, Variant *left);
 
-// std::tuple<EvalStatus, Variant> eval(Context *cx, Block const &block);
+// std::tuple<EvalStatus, Variant> eval_block(Context *cx, Block const &block);
 
 static inline std::optional<VariableType> function_value_type(std::string_view type)
 {
