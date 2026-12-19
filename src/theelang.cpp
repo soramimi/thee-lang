@@ -790,6 +790,7 @@ int parse_binary_operator(Context *cx, std::string_view s, Operator *op_out)
 		{ 5, op_sub },
 		{ 6, op_div },
 		{ 6, op_mul },
+		{ 6, op_mod },
 	};
 	for (auto const &item : items) {
 		if (Match(item.op.size(), item.priority, item.op)) {
@@ -1476,6 +1477,10 @@ EvalStatus eval2(Context *cx, const Statement &st, Variant *left)
 			right = rvalue(cx, right);
 			if (cx->has_error()) return Error;
 		}
+		if (f.op == op_mod && (!left->is_i64() || !right.is_i64())) {
+			cx->push_error("Remainder requires two i64 operands");
+			return Error;
+		}
 		if (f.op == op_assign) {
 			right = rvalue(cx, right);
 			if (cx->has_error()) return Error;
@@ -1549,7 +1554,7 @@ EvalStatus eval2(Context *cx, const Statement &st, Variant *left)
 					cx->push_error("Integer overflow");
 					return Error;
 				}
-			} else if (f.op == op_div) {
+			} else if (f.op == op_div || f.op == op_mod) {
 				if (y == 0) {
 					cx->push_error("Division by zero");
 					return Error;
@@ -1558,7 +1563,7 @@ EvalStatus eval2(Context *cx, const Statement &st, Variant *left)
 					cx->push_error("Integer overflow");
 					return Error;
 				}
-				result = x / y;
+				result = f.op == op_mod ? x % y : x / y;
 			} else if (f.op == op_eq) {
 				result = (x == y) ? 1 : 0;
 			} else if (f.op == op_ne) {
@@ -1578,7 +1583,7 @@ EvalStatus eval2(Context *cx, const Statement &st, Variant *left)
 			double y = rvalue(cx, right).to_f64(cx);
 			if (std::isnan(x) || std::isnan(y)) {
 				left->value = std::nan("");
-				break;
+				continue;
 			}
 			if (f.op == op_add) {
 				left->value = x + y;

@@ -150,6 +150,31 @@ TEST(Calc, LogicalErrors)
 	EXPECT_EQ(cx.get_variable("old").to_stdstring(), "true");
 }
 
+TEST(Calc, IntegerRemainder)
+{
+	EXPECT_EQ(calc_i64("7 % 3"), 1);
+	EXPECT_EQ(calc_i64("-7 % 3"), -1);
+	EXPECT_EQ(calc_i64("7 % -3"), 1);
+	EXPECT_EQ(calc_i64("-7 % -3"), -1);
+	EXPECT_EQ(calc_i64("0x8000000000000000 % 3"), -2);
+	EXPECT_EQ(calc_i64("2 + 17 % 5 * 3"), 8);
+	EXPECT_EQ(calc_i64("20 / 2 % 3"), 1);
+	EXPECT_EQ(calc_i64("i64 n=4; n % (1+1) == 0"), 1);
+	EXPECT_EQ(calc_i64("true || (5 % 0)"), 1);
+}
+
+TEST(Calc, RemainderErrors)
+{
+	for (auto expr : {"1 % 0", "-9223372036854775808 % -1", "1.5 % 1", "1 % 1.5",
+					  "NaN % 1", "true % 2", R"("a" % "b")", "1 %"}) {
+		Context cx;
+		cx.set_variable("n", int64_t{9});
+		calc(&cx, std::string("n = ") + expr + "; n=0;");
+		EXPECT_TRUE(cx.has_error()) << expr;
+		EXPECT_EQ(cx.get_variable("n").to_i64(&cx), 9) << expr;
+	}
+}
+
 TEST(Calc, Double)
 {
 	EXPECT_EQ(calc_f64("42"), 42);

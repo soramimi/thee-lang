@@ -293,6 +293,7 @@ static constexpr std::string_view op_or = "||";
 static constexpr std::string_view op_add = "+";
 static constexpr std::string_view op_sub = "-";
 static constexpr std::string_view op_mul = "*";
+static constexpr std::string_view op_mod = "%";
 static constexpr std::string_view op_div = "/";
 static constexpr std::string_view op_eq = "==";
 static constexpr std::string_view op_ne = "!=";
