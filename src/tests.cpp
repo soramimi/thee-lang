@@ -8,6 +8,71 @@
 
 using namespace theelang;
 
+TEST(Calc, BoolValues)
+{
+	Context cx;
+	auto result = calc(&cx, R"(
+		bool empty, flag = true;
+		auto copy = flag;
+		flag = false;
+		bool number = -2, text = "", view = slice("abc", 0, 1);
+		i64 i = copy;
+		f64 f = flag;
+		string s = copy;
+		flag != copy;
+	)");
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	ASSERT_TRUE(result.is_bool());
+	EXPECT_TRUE(std::get<bool>(result.value));
+	for (auto name : {"empty", "flag", "copy", "number", "text", "view"}) {
+		EXPECT_TRUE(cx.get_variable(name).is_bool()) << name;
+	}
+	EXPECT_EQ(calc_string(R"(sprintf("%s/%s",true,false))"), "true/false");
+	EXPECT_EQ(calc(&cx, R"(sprintf("%s%s%s%s%s%s",empty,flag,copy,number,text,view))").to_stdstring(),
+			  "falsefalsetruetruefalsetrue");
+	EXPECT_EQ(cx.get_variable("i").to_i64(&cx), 1);
+	EXPECT_EQ(cx.get_variable("f").to_f64(&cx), 0.0);
+	EXPECT_EQ(cx.get_variable("s").to_stdstring(), "true");
+	cx.set_variable("host", true);
+	EXPECT_TRUE(calc(&cx, "host = 0;").is_bool());
+	EXPECT_FALSE(boolean_cast(&cx, cx.get_variable("host")));
+	EXPECT_FALSE(cx.has_error());
+}
+
+TEST(Calc, BoolControlFlow)
+{
+	Context cx;
+	auto v = calc(&cx, R"(
+		func bool same(bool a, bool b) { return a == b; }
+		func bool positive(i64 n) { return n > 0; }
+		i64 count = 0;
+		bool running = true;
+		while (running) {
+			count = count + 1;
+			if (same(positive(count), true)) running = false;
+			break;
+		}
+		if (false) count = 9;
+		running;
+	)");
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	ASSERT_TRUE(v.is_bool());
+	EXPECT_FALSE(std::get<bool>(v.value));
+	EXPECT_EQ(cx.get_variable("count").to_i64(&cx), 1);
+	EXPECT_EQ(calc_i64("bool trueFlag = true; i64 false1 = trueFlag; false1;"), 1);
+}
+
+TEST(Calc, BoolErrors)
+{
+	for (auto source : {"bool true;", "auto false = 1;", "i64 bool;", "func bool true() { return false; }",
+						"func void f(bool false) {}", "true = false;", "true + false", "-true", "false < true",
+						R"(slice("abc",false,1))"}) {
+		Context cx;
+		calc(&cx, source);
+		EXPECT_TRUE(cx.has_error()) << source;
+	}
+}
+
 TEST(Calc, Double)
 {
 	EXPECT_EQ(calc_f64("42"), 42);

@@ -69,6 +69,7 @@ Variant lib_std_slice(Context *cx, const std::vector<Statement> &args)
 		cx->push_error("slice() argument " + std::to_string(i + 1) + ": " + message);
 	};
 	auto type_name = [](Variant const &v) -> std::string {
+		if (v.is_bool()) return "bool";
 		if (v.is_i64()) return "i64";
 		if (v.is_f64()) return "f64";
 		if (v.is_string()) return "string";

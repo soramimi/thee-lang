@@ -91,10 +91,11 @@ std::string Context::what_error() const
 
 void Context::set_variable(std::string_view name, const Variant &value)
 {
-	auto type = value.is_i64() ? VariableType::I64 :
-								 value.is_f64() ? VariableType::F64 :
-												  value.is_string() ? VariableType::String :
-																	  value.is_strview() ? VariableType::StringView : VariableType::Auto;
+	auto type = value.is_bool() ? VariableType::Bool :
+				value.is_i64() ? VariableType::I64 :
+				value.is_f64() ? VariableType::F64 :
+				value.is_string() ? VariableType::String :
+				value.is_strview() ? VariableType::StringView : VariableType::Auto;
 	variables[std::string(name)] = std::make_shared<Variable>(Variable{type, value});
 }
 
@@ -113,6 +114,7 @@ Variant Context::get_variable(std::string_view name) const
 
 std::string Variant::to_stdstring() const
 {
+	if (is_bool()) return std::get<bool>(value) ? "true" : "false";
 	if (is_string() || is_strview()) {
 		return std::string(to_strview().bytes().value());
 	}
@@ -155,6 +157,7 @@ StringView Variant::to_strview() const
 
 double Variant::to_f64(Context *cx) const
 {
+	if (is_bool()) return std::get<bool>(value) ? 1.0 : 0.0;
 	if (is_f64()) {
 		return std::get<double>(value);
 	}
@@ -192,6 +195,7 @@ double Variant::to_f64(Context *cx) const
 
 int64_t Variant::to_i64(Context *cx) const
 {
+	if (is_bool()) return std::get<bool>(value) ? 1 : 0;
 	if (is_i64()) {
 		return std::get<int64_t>(value);
 	}
@@ -515,7 +519,7 @@ int parse_string(Context *cx, const char *begin, const char *end, std::string *o
 
 bool is_type_name(std::string_view sym)
 {
-	return sym == kw_f64 || sym == kw_i64 || sym == kw_string || sym == kw_strview || sym == kw_auto;
+	return sym == kw_bool || sym == kw_f64 || sym == kw_i64 || sym == kw_string || sym == kw_strview || sym == kw_auto;
 }
 
 bool is_reserved_name(std::string_view name)
@@ -530,6 +534,9 @@ bool is_reserved_name(std::string_view name)
 		kw_return,
 		kw_func,
 		kw_f64,
+		kw_bool,
+		kw_true,
+		kw_false,
 		kw_i64,
 		kw_string,
 		kw_strview,
@@ -659,6 +666,10 @@ int parse_factor(Context *cx, std::string_view s, Variant *var)
 		if (cx->has_error()) return 0;
 		if (n > 0) {
 			s.remove_prefix(n);
+			if (symbol == kw_true || symbol == kw_false) {
+				*var = (symbol == kw_true);
+				return Done();
+			}
 			if (!s.empty()) {
 				if (s[0] == '(') {
 					s.remove_prefix(1);
@@ -1096,7 +1107,10 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 
 			auto def = std::make_shared<Define>(name);
 			Variant initial;
-			if (sym == kw_f64) {
+			if (sym == kw_bool) {
+				def->type = VariableType::Bool;
+				initial = false;
+			} else if (sym == kw_f64) {
 				def->type = VariableType::F64;
 				initial = 0.0;
 			} else if (sym == kw_i64) {
@@ -1222,6 +1236,7 @@ Variant rvalue(Context *cx, const Variant &v)
 bool boolean_cast(Context *cx, const Variant &v)
 {
 	Variant right = rvalue(cx, v);
+	if (right.is_bool()) return std::get<bool>(right.value);
 	if (right.is_i64()) {
 		return right.to_i64(cx) != 0;
 	} else if (right.is_f64()) {
@@ -1240,7 +1255,9 @@ std::optional<Variant> convert_value(Context *cx, VariableType type, const Varia
 {
 	if (!value.validate_text(cx)) return std::nullopt;
 	Variant result;
-	if (type == VariableType::F64) {
+	if (type == VariableType::Bool) {
+		result = boolean_cast(cx, value);
+	} else if (type == VariableType::F64) {
 		result = value.to_f64(cx);
 	} else if (type == VariableType::I64) {
 		result = value.to_i64(cx);
@@ -1459,8 +1476,11 @@ EvalStatus eval2(Context *cx, const Statement &st, Variant *left)
 				cx->push_error("Left-hand side of assignment must be a variable");
 				return Error;
 			}
-		} else if (left->is_monostate() && f.op == op_add && (right.is_string() || right.is_strview())) {
+		} else if (left->is_monostate() && f.op == op_add && (right.is_bool() || right.is_string() || right.is_strview())) {
 			*left = std::move(right);
+		} else if (left->is_bool() && right.is_bool() && (f.op == op_eq || f.op == op_ne)) {
+			bool equal = std::get<bool>(left->value) == std::get<bool>(right.value);
+			left->value = f.op == op_eq ? equal : !equal;
 		} else if ((left->is_monostate() || left->is_string() || left->is_strview()) && (right.is_string() || right.is_strview())) {
 			// Keep both owners alive until the operation has consumed the views.
 			auto lhs = left->to_strview();
@@ -1642,7 +1662,7 @@ std::optional<Function> parse_function_definition(Context *cx, std::string_view 
 	int n = parse_symbol(cx, s, &type);
 	auto return_type = function_value_type(type);
 	if (!return_type && type != kw_void) {
-		cx->push_error("Expected return type (void, i64, f64, string or strview)");
+		cx->push_error("Expected return type (void, bool, i64, f64, string or strview)");
 		return std::nullopt;
 	}
 	s.remove_prefix(n);

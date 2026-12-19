@@ -52,7 +52,7 @@ static inline int scan_space(Context *cx, std::string_view s)
 	return scan_space(cx, s.data(), s.data() + s.size());
 }
 
-enum class VariableType { Auto, I64, F64, String, StringView };
+enum class VariableType { Auto, Bool, I64, F64, String, StringView };
 struct Variable;
 
 class Symbol {
@@ -169,10 +169,12 @@ public:
 
 class Variant {
 public:
-	std::variant<std::monostate, double, int64_t, String, StringView, Symbol, std::shared_ptr<Define>, std::shared_ptr<Statement>, std::shared_ptr<CallFunction>> value;
+	std::variant<std::monostate, bool, double, int64_t, String, StringView, Symbol, std::shared_ptr<Define>, std::shared_ptr<Statement>, std::shared_ptr<CallFunction>> value;
 	Variant()
 	{
 	}
+	Variant(bool v) : value(v) {}
+	Variant(char const *s) : Variant(std::string(s)) {}
 	Variant(double v) : value(v) {}
 	Variant(int64_t v) : value(v) {}
 	Variant(std::string s) : value(String{std::move(s)}) {}
@@ -184,6 +186,10 @@ public:
 	bool is_monostate() const
 	{
 		return std::holds_alternative<std::monostate>(value);
+	}
+	bool is_bool() const
+	{
+		return std::holds_alternative<bool>(value);
 	}
 	bool is_f64() const
 	{
@@ -305,6 +311,9 @@ static constexpr std::string_view kw_return = "return";
 static constexpr std::string_view kw_func = "func";
 
 static constexpr std::string_view kw_f64 = "f64";
+static constexpr std::string_view kw_bool = "bool";
+static constexpr std::string_view kw_true = "true";
+static constexpr std::string_view kw_false = "false";
 static constexpr std::string_view kw_i64 = "i64";
 static constexpr std::string_view kw_string = "string";
 static constexpr std::string_view kw_strview = "strview";
@@ -513,6 +522,7 @@ EvalStatus eval_loop(Context *cx, Block const &condition, Block const &body, boo
 
 static inline std::optional<VariableType> function_value_type(std::string_view type)
 {
+	if (type == kw_bool) return VariableType::Bool;
 	if (type == kw_i64) return VariableType::I64;
 	if (type == kw_f64) return VariableType::F64;
 	if (type == kw_string) return VariableType::String;
