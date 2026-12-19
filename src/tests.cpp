@@ -269,6 +269,58 @@ TEST(Calc, CompoundAssignmentErrors)
 	EXPECT_EQ(cx.get_variable("x").to_i64(&cx), INT64_MIN);
 }
 
+TEST(Calc, ConditionalPrecedence)
+{
+	EXPECT_EQ(calc_i64("true || false ? 7 : 3"), 7);
+	EXPECT_EQ(calc_i64("false && true ? 1 : 2 + 3 * 4"), 14);
+	EXPECT_EQ(calc_i64("true ? 0 : true ? 2 : 3"), 0);
+	EXPECT_EQ(calc_i64("false ? 1 : true ? 2 : 3"), 2);
+	EXPECT_EQ(calc_i64("true ? false ? 1 : 2 : 3"), 2);
+	EXPECT_EQ(calc_i64("2 * (0 ? 7 : 3)"), 6);
+	EXPECT_EQ(calc_i64("i64 x = 0; x = 1 ? 4 : 5; x += false ? 3 : 2; x;"), 6);
+	EXPECT_EQ(calc_i64("i64 x=0; false ? x=1 : x=2; x;"), 2);
+	EXPECT_EQ(calc_i64("func i64 abs(i64 n) { return n<0 ? -n : n; } abs(-4);"), 4);
+	EXPECT_EQ(calc_string(R"(slice("abcd", true ? 1 : 2, false ? 2 : 3))"), "bc");
+}
+
+TEST(Calc, ConditionalEvaluation)
+{
+	Context cx;
+	auto result = calc(&cx, R"(
+		i64 n=0;
+		func i64 tick() { n+=1; return n; }
+		auto v = tick() ? tick() : (n=99);
+		false ? unknown() : true ? v : 1/0;
+	)");
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	EXPECT_EQ(result.to_i64(&cx), 2);
+	EXPECT_EQ(cx.get_variable("n").to_i64(&cx), 2);
+	auto view = calc(&cx, R"("" ? missing : slice("abc",1,3))");
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	ASSERT_TRUE(view.is_strview());
+	EXPECT_EQ(view.to_stdstring(), "bc");
+	EXPECT_TRUE(calc(&cx, R"("x" ? false : 1.5)").is_bool());
+	EXPECT_TRUE(calc(&cx, "false ? true : 1.5").is_f64());
+	EXPECT_FALSE(cx.has_error());
+}
+
+TEST(Calc, ConditionalErrors)
+{
+	for (auto source : {"true ? 1", "true ? : 1", "false ? 1 :", "? 1 : 2", "false ? (1+) : 3",
+						"true ? 1 : (2+)", "true ? 1 : 2 : 3", "true ? 0 ? 1 : 2"}) {
+		Context cx;
+		calc(&cx, std::string("i64 x=1; ") + source);
+		EXPECT_TRUE(cx.has_error()) << source;
+		EXPECT_FALSE(cx.find_variable("x")) << source;
+	}
+	for (auto source : {"true ? 1/0 : 3", "false ? 3 : 1/0", "1/0 ? 1 : 2"}) {
+		Context cx;
+		calc(&cx, std::string("i64 x=9; x=") + source + "; x=0;");
+		EXPECT_EQ(cx.what_error(), "Division by zero");
+		EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 9);
+	}
+}
+
 TEST(Calc, Double)
 {
 	EXPECT_EQ(calc_f64("42"), 42);

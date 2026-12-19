@@ -287,6 +287,7 @@ int parse_symbol(Context *cx, std::string_view s, std::string_view *out);
 int parse_string(Context *cx, char const *begin, char const *end, std::string *out);
 
 
+static constexpr std::string_view op_conditional = "?";
 static constexpr std::string_view op_not = "!";
 static constexpr std::string_view op_and = "&&";
 static constexpr std::string_view op_or = "||";
@@ -419,6 +420,8 @@ public:
 	std::shared_ptr<Block> cond_expr;
 };
 
+struct ConditionalExpression;
+
 class Statement {
 private:
 public:
@@ -426,7 +429,7 @@ public:
 		SourceLocation location;
 		Operator op;
 		Variant operand;
-		std::variant<std::monostate, VariableType, std::shared_ptr<ControlFlowIf>, std::shared_ptr<ControlFlowFor>, std::shared_ptr<ControlFlowWhile>, std::shared_ptr<ControlFlowDoWhile>> control_flow;
+		std::variant<std::monostate, VariableType, std::shared_ptr<ControlFlowIf>, std::shared_ptr<ControlFlowFor>, std::shared_ptr<ControlFlowWhile>, std::shared_ptr<ControlFlowDoWhile>, std::shared_ptr<ConditionalExpression>> control_flow;
 		Instruction() = default;
 		Instruction(Operator op, Variant operand, SourceLocation loc)
 			: location(loc), op(op)
@@ -434,6 +437,11 @@ public:
 		{}
 	};
 	std::vector<Instruction> instructions;
+};
+
+struct ConditionalExpression {
+	Statement when_true;
+	Statement when_false;
 };
 
 class Block {

@@ -869,6 +869,26 @@ int parse_formula(Context *cx, std::string_view s, int current_priority, Stateme
 		s.remove_prefix(n);
 	}
 
+	// Only the assignment level can consume '?' after the logical OR expression.
+	// Both arms accept assignments and nested conditionals, binding to the right.
+	if (current_priority == 1 && !s.empty() && s.front() == '?') {
+		auto question = cx->location;
+		s.remove_prefix(1);
+		auto branches = std::make_shared<ConditionalExpression>();
+		int n = parse_formula(cx, s, 1, &branches->when_true);
+		if (cx->has_error()) return 0;
+		s.remove_prefix(n);
+		if (!accept_next_char(cx, &s, ':')) {
+			cx->push_error("Expected ':' in conditional expression");
+			return 0;
+		}
+		n = parse_formula(cx, s, 1, &branches->when_false);
+		if (cx->has_error()) return 0;
+		s.remove_prefix(n);
+		st->instructions.emplace_back(Operator(op_conditional, 1), Variant{}, question);
+		st->instructions.back().control_flow = std::move(branches);
+	}
+
 	{
 		size_t i = st->instructions.size();
 		while (i > 0) {
@@ -1447,6 +1467,15 @@ EvalStatus eval2(Context *cx, const Statement &st, Variant *left)
 			auto converted = convert_value(cx, def->type, v);
 			if (!converted) return Error;
 			cx->current_scope()[def->name] = std::make_shared<Variable>(Variable{def->type, *converted});
+			continue;
+		}
+		if (f.op == op_conditional) {
+			bool condition = boolean_cast(cx, *left);
+			if (cx->has_error()) return Error;
+			auto const &branches = std::get<std::shared_ptr<ConditionalExpression>>(f.control_flow);
+			auto const &selected = condition ? branches->when_true : branches->when_false;
+			*left = eval_argument(cx, selected);
+			if (cx->has_error()) return Error;
 			continue;
 		}
 		if (f.op == op_and || f.op == op_or) {
