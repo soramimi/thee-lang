@@ -175,6 +175,48 @@ TEST(Calc, RemainderErrors)
 	}
 }
 
+TEST(Calc, BitwiseOperators)
+{
+	EXPECT_EQ(calc_i64("0xAA & 0x0F"), 10);
+	EXPECT_EQ(calc_i64("0xA0 | 0x0F"), 175);
+	EXPECT_EQ(calc_i64("0xAA ^ 0xFF"), 85);
+	EXPECT_EQ(calc_i64("~0"), -1);
+	EXPECT_EQ(calc_i64("i64 x=-2; ~~x"), -2);
+	EXPECT_EQ(calc_i64("~0x8000000000000000"), INT64_MAX);
+	EXPECT_EQ(calc_i64("1 | 3 ^ 6 & 2"), 1);
+	EXPECT_EQ(calc_i64("1 << 2 + 1"), 8);
+	EXPECT_EQ(calc_i64("4 >> 1 == 2 & 3"), 1);
+	EXPECT_EQ(calc_i64("1 | 0 && 0 || 2 & 1"), 0);
+	EXPECT_EQ(calc_i64("~1 + 2"), 0);
+	EXPECT_EQ(calc_i64("8 >> 1 >> 1"), 2);
+}
+
+TEST(Calc, ShiftBoundaries)
+{
+	EXPECT_EQ(calc_i64("1 << 63"), INT64_MIN);
+	EXPECT_EQ(calc_i64("0x8000000000000000 << 1"), 0);
+	EXPECT_EQ(calc_i64("-1 << 1"), -2);
+	EXPECT_EQ(calc_i64("-3 >> 1"), -2);
+	EXPECT_EQ(calc_i64("-3 >> 0"), -3);
+	EXPECT_EQ(calc_i64("0x8000000000000000 >> 63"), -1);
+	EXPECT_EQ(calc_i64("0x7fffffffffffffff >> 63"), 0);
+	for (auto source : {"1 << -1", "1 >> 64", "1 << 9223372036854775807", "1 >> -9223372036854775808"}) {
+		Context cx;
+		calc(&cx, source);
+		EXPECT_EQ(cx.what_error(), "Shift count must be between 0 and 63") << source;
+	}
+}
+
+TEST(Calc, BitwiseErrors)
+{
+	for (auto source : {"~", "1 <<", "1 &", "1 ||| 2", "~true", "~missing", "1 & 1.0",
+						"false | 2", "1 ^ NaN", R"("a" << 1)", R"(1 >> "2")"}) {
+		Context cx;
+		calc(&cx, source);
+		EXPECT_TRUE(cx.has_error()) << source;
+	}
+}
+
 TEST(Calc, Double)
 {
 	EXPECT_EQ(calc_f64("42"), 42);

@@ -725,8 +725,8 @@ int parse_factor(Context *cx, std::string_view s, Variant *var)
 		}
 	}
 
-	if (s[0] == '-' || s[0] == '!') {
-		auto unary = s[0] == '!' ? op_not : op_sub;
+	if (s[0] == '-' || s[0] == '!' || s[0] == '~') {
+		auto unary = s[0] == '!' ? op_not : s[0] == '~' ? op_bit_not : op_sub;
 		s.remove_prefix(1);
 		Variant var2;
 		n = parse_factor(cx, s, &var2);
@@ -736,7 +736,7 @@ int parse_factor(Context *cx, std::string_view s, Variant *var)
 		if (n > 0) {
 			s.remove_prefix(n);
 			std::shared_ptr<Statement> st = std::make_shared<Statement>();
-			st->instructions.emplace_back(Operator(unary, 7), var2, location);
+			st->instructions.emplace_back(Operator(unary, 11), var2, location);
 			*var = st;
 			return Done();
 		}
@@ -779,18 +779,23 @@ int parse_binary_operator(Context *cx, std::string_view s, Operator *op_out)
 	static constexpr OpItem items[] = {
 		{ 2, op_or },
 		{ 3, op_and },
-		{ 4, op_eq },
-		{ 4, op_ne },
-		{ 4, op_ge },
-		{ 4, op_le },
-		{ 4, op_gt },
-		{ 4, op_lt },
+		{ 7, op_eq },
+		{ 7, op_ne },
+		{ 7, op_ge },
+		{ 7, op_le },
+		{ 8, op_shl },
+		{ 8, op_shr },
 		{ 1, op_assign },
-		{ 5, op_add },
-		{ 5, op_sub },
-		{ 6, op_div },
-		{ 6, op_mul },
-		{ 6, op_mod },
+		{ 4, op_bit_or },
+		{ 5, op_bit_xor },
+		{ 6, op_bit_and },
+		{ 7, op_gt },
+		{ 7, op_lt },
+		{ 9, op_add },
+		{ 9, op_sub },
+		{ 10, op_div },
+		{ 10, op_mul },
+		{ 10, op_mod },
 	};
 	for (auto const &item : items) {
 		if (Match(item.op.size(), item.priority, item.op)) {
@@ -815,7 +820,7 @@ int parse_formula(Context *cx, std::string_view s, int current_priority, Stateme
 			return 0;
 		}
 		s.remove_prefix(n);
-		st->instructions.emplace_back(Operator(op_add, 5), var, location);
+		st->instructions.emplace_back(Operator(op_add, 9), var, location);
 	}
 	Operator op(op_add, 1);
 	while (1) {
@@ -1467,6 +1472,16 @@ EvalStatus eval2(Context *cx, const Statement &st, Variant *left)
 		if (cx->has_error()) {
 			return Error;
 		}
+		if (f.op == op_bit_not) {
+			right = rvalue(cx, right);
+			if (cx->has_error()) return Error;
+			if (!right.is_i64()) {
+				cx->push_error("Bitwise complement requires an i64 operand");
+				return Error;
+			}
+			*left = i64_from_bits(~static_cast<uint64_t>(std::get<int64_t>(right.value)));
+			continue;
+		}
 		if (f.op == op_not) {
 			*left = !boolean_cast(cx, right);
 			if (cx->has_error()) return Error;
@@ -1476,6 +1491,35 @@ EvalStatus eval2(Context *cx, const Statement &st, Variant *left)
 			*left = rvalue(cx, *left);
 			right = rvalue(cx, right);
 			if (cx->has_error()) return Error;
+		}
+		if (f.op == op_bit_and || f.op == op_bit_or || f.op == op_bit_xor ||
+			f.op == op_shl || f.op == op_shr) {
+			if (!left->is_i64() || !right.is_i64()) {
+				cx->push_error("Bitwise operators require two i64 operands");
+				return Error;
+			}
+			uint64_t bits = static_cast<uint64_t>(std::get<int64_t>(left->value));
+			int64_t rhs = std::get<int64_t>(right.value);
+			if (f.op == op_bit_and) {
+				bits &= static_cast<uint64_t>(rhs);
+			} else if (f.op == op_bit_or) {
+				bits |= static_cast<uint64_t>(rhs);
+			} else if (f.op == op_bit_xor) {
+				bits ^= static_cast<uint64_t>(rhs);
+			} else {
+				if (rhs < 0 || rhs >= 64) {
+					cx->push_error("Shift count must be between 0 and 63");
+					return Error;
+				}
+				if (f.op == op_shl) {
+					bits <<= rhs;
+				} else {
+					// Sign-extend without relying on signed right shift in C++17.
+					bits = (bits >> 63) ? ~(~bits >> rhs) : bits >> rhs;
+				}
+			}
+			*left = i64_from_bits(bits);
+			continue;
 		}
 		if (f.op == op_mod && (!left->is_i64() || !right.is_i64())) {
 			cx->push_error("Remainder requires two i64 operands");
