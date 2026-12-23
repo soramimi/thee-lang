@@ -4,7 +4,7 @@
 
 ### P0　固定長配列の生成と安全な読み書き
 
-- [ ] `ByteArray` と内部参照 `ByteRef` を `Variant` に追加し、`VariableType` に `Bytes` を追加する。
+- [x] `ByteArray` と内部参照 `ByteRef` を `Variant` に追加し、`VariableType` に `Bytes` を追加する。
 - [ ] `bytes` の宣言、初期化、共有代入、`auto` の型推論と再代入に対応する。
 - [ ] `bytes(n)`、`bytes(n, value)` と `len(b)` を実装し、長さ、初期値、メモリ確保の失敗を検査する。
 - [ ] `LValue` と `resolve_lvalue()` を導入し、既存の変数の読み書きを共通化する。

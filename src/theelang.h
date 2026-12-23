@@ -52,7 +52,7 @@ static inline int scan_space(Context *cx, std::string_view s)
 	return scan_space(cx, s.data(), s.data() + s.size());
 }
 
-enum class VariableType { Auto, Bool, I64, F64, String, StringView };
+enum class VariableType { Auto, Bool, I64, F64, String, StringView, Bytes };
 struct Variable;
 
 class Symbol {
@@ -167,9 +167,28 @@ public:
 	}
 };
 
+class ByteArray {
+	using Storage = std::vector<uint8_t>;
+	std::shared_ptr<Storage> storage_;
+
+public:
+	explicit ByteArray(size_t size = 0, uint8_t initial = 0)
+		: storage_(std::make_shared<Storage>(size, initial)) {}
+
+	size_t size() const { return storage_->size(); }
+	uint8_t at(size_t index) const { return storage_->at(index); }
+	void set(size_t index, uint8_t value) { storage_->at(index) = value; }
+};
+
+// Keep the allocation alive even if the source variable is rebound.
+struct ByteRef {
+	ByteArray array;
+	size_t offset;
+};
+
 class Variant {
 public:
-	std::variant<std::monostate, bool, double, int64_t, String, StringView, Symbol, std::shared_ptr<Define>, std::shared_ptr<Statement>, std::shared_ptr<CallFunction>> value;
+	std::variant<std::monostate, bool, double, int64_t, String, StringView, ByteArray, ByteRef, Symbol, std::shared_ptr<Define>, std::shared_ptr<Statement>, std::shared_ptr<CallFunction>> value;
 	Variant()
 	{
 	}
@@ -179,6 +198,10 @@ public:
 	Variant(int64_t v) : value(v) {}
 	Variant(std::string s) : value(String{std::move(s)}) {}
 	Variant(StringView s) : value(s) {}
+	Variant(ByteArray b) : value(std::move(b)) {}
+	Variant(ByteRef ref) : value(std::move(ref)) {}
+	bool is_bytes() const { return std::holds_alternative<ByteArray>(value); }
+	bool is_byte_ref() const { return std::holds_alternative<ByteRef>(value); }
 	Variant(Symbol const &s) : value(s) {}
 	Variant(std::shared_ptr<Statement> st) : value(st) {}
 	Variant(std::shared_ptr<CallFunction> func) : value(func) {}
