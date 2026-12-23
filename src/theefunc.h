@@ -20,6 +20,8 @@ Variant lib_std_resize(Context *cx, std::vector<Statement> const &args);
 Variant lib_std_append(Context *cx, std::vector<Statement> const &args);
 Variant lib_std_hex(Context *cx, std::vector<Statement> const &args);
 Variant lib_std_unhex(Context *cx, std::vector<Statement> const &args);
+Variant lib_std_read_bytes(Context *cx, std::vector<Statement> const &args);
+Variant lib_std_write_bytes(Context *cx, std::vector<Statement> const &args);
 Variant lib_std_len(Context *cx, std::vector<Statement> const &args);
 
 Variant lib_std_slice(Context *cx, std::vector<Statement> const &args);

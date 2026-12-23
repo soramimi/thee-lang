@@ -7,7 +7,7 @@ thee-lang は自作プログラミング言語の開発プロジェクトです�
 - 64 ビット符号付き整数、浮動小数点数、文字列の式を評価します。整数には十進表記と `0x` で始まる十六進表記を使えます。
 - `+`、`-`、`*`、`/`、比較演算子 `==`、`!=`、`<`、`>`、`<=`、`>=`、括弧、単項の負号を扱います。空白と `//`・`/* ... */` コメントも使えます。
 - 変数への代入、複数の文、`if`・`else`、`for`・`while`・`do ... while`、ループ内の `break` と `continue` を扱います。文を `{ ... }` でまとめられます。
-- `sqrt`、`hypot`、`len`、`slice`、`bytes`、`string`、`clone`、`fill`、`print`、`println`、`eprint`、`eprintln`、`printf`、`eprintf`、`sprintf` を呼び出せます。
+- `sqrt`、`hypot`、`len`、`slice`、`bytes`、`string`、`clone`、`fill`、`copy`、`resize`、`append`、`hex`、`unhex`、`read_bytes`、`write_bytes`、`print`、`println`、`eprint`、`eprintln`、`printf`、`eprintf`、`sprintf` を呼び出せます。
 - 文字列同士の `+` は連結、`/` はパス結合です。
 - 整数同士の除算はゼロ方向に切り捨てます。整数演算の桁あふれやゼロ除算はエラーとして扱います。
 
@@ -136,6 +136,46 @@ println(text, string(saved));  // BCC ABC
 - 要素には `+=`、`-=`、`*=`、`/=` と前置・後置の `++`、`--` が使えます。`b[i++] += 1` は添字を一度だけ評価し、右辺の評価前に対象と元の値を確定します。255 の増加、0 の減少、ゼロ除算はエラーになり、演算結果を書き込みません。
 - `==` と `!=` は配列の長さと各バイトを比較して `bool` を返します。大小比較や真偽値への変換はできません。
 - `bytes(s)` は `string` または `strview` から、`string(b)` は `bytes` から全バイトをコピーします。末尾に NUL を追加せず、埋め込み NUL や不正な UTF-8 も保持します。文字列として出力する場合は `print(string(b))` のように明示的に変換します。
+
+### 部分配列とバイナリ入出力
+
+```text
+bytes b = unhex("00112233");
+i64 copied = copy(b[1..], b[..3]);  // copied は 3
+println(hex(b));                // 00001122
+bytes old = b[2..];
+b = append(resize(b, 2), 255);
+println(hex(b), hex(old));      // 0000ff 1122
+```
+
+`read_bytes(dst)` はホストが指定した入力から `dst` に読み込み、`write_bytes(src)` はホストが指定した出力に `src` を書き出します。どちらも渡した `bytes` の範囲で同期転送を 1 回行い、実際のバイト数を `i64` で返します。空配列では入出力を呼ばずに 0 を返します。短い読み込みでは残りの領域は変わりません。例えば、以下は読み取れた分だけを出力する例です。
+
+```text
+bytes buffer = bytes(4096);
+i64 n = read_bytes(buffer);
+i64 sent = 0;
+while (sent < n) {
+    i64 count = write_bytes(buffer[sent..n]);
+    if (count == 0) break;
+    sent += count;
+}
+```
+
+C++ 側では、ファイルやソケットの寿命をホストが管理し、`calc()` の前に `Context` にコールバックを設定します。次の例は開いているバイナリファイル `input`、`output`（いずれも `std::FILE *`）を使います。
+
+```cpp
+theelang::Context cx;
+cx.read_bytes = [input](uint8_t *dst, size_t size) -> int64_t {
+    auto n = std::fread(dst, 1, size, input);
+    return std::ferror(input) ? -1 : static_cast<int64_t>(n);
+};
+cx.write_bytes = [output](const uint8_t *src, size_t size) -> int64_t {
+    auto n = std::fwrite(src, 1, size, output);
+    return std::ferror(output) ? -1 : static_cast<int64_t>(n);
+};
+```
+
+ポインタの使用は呼び出し中の指定範囲に限ります。読み込み側は返すバイト数までを先頭から更新します。非空の転送でのコールバック未設定、負の戻り値、範囲を超える戻り値、標準例外はエラーです。すでに転送したデータは巻き戻しません。ファイルを開く操作やネットワーク接続の作成はホスト側で行います。
 
 ## 文字列の添字とバイト長
 

@@ -295,6 +295,11 @@ struct Variable {
 class Context {
 public:
 	using Scope = std::unordered_map<std::string, std::shared_ptr<Variable>>;
+	// Synchronous host I/O. The buffer is borrowed only for this call.
+	// Return the transferred byte count, or a negative value on failure.
+	std::function<int64_t(uint8_t *, size_t)> read_bytes;
+	std::function<int64_t(const uint8_t *, size_t)> write_bytes;
+
 	Scope variables;
 	std::vector<Scope> local_scopes;
 
@@ -424,6 +429,8 @@ static constexpr std::string_view fn_resize = "resize";
 static constexpr std::string_view fn_append = "append";
 static constexpr std::string_view fn_hex = "hex";
 static constexpr std::string_view fn_unhex = "unhex";
+static constexpr std::string_view fn_read_bytes = "read_bytes";
+static constexpr std::string_view fn_write_bytes = "write_bytes";
 static constexpr std::string_view fn_len = "len";
 static constexpr std::string_view fn_slice = "slice";
 static constexpr std::string_view fn_print = "print";

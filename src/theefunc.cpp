@@ -310,6 +310,49 @@ Variant lib_std_unhex(Context *cx, const std::vector<Statement> &args)
 	return result;
 }
 
+static Variant transfer_bytes(Context *cx, const std::vector<Statement> &args, bool reading)
+{
+	if (args.size() != 1) {
+		cx->push_error(reading ? "read_bytes() takes one argument" : "write_bytes() takes one argument");
+		return {};
+	}
+	auto buffer = eval_argument(cx, args[0]);
+	if (cx->has_error()) return {};
+	if (!buffer.is_bytes()) {
+		cx->push_error(reading ? "read_bytes() requires bytes" : "write_bytes() requires bytes");
+		return {};
+	}
+	auto &bytes = std::get<ByteArray>(buffer.value);
+	if (!bytes.size()) return int64_t{0};
+	if (reading ? !cx->read_bytes : !cx->write_bytes) {
+		cx->push_error(reading ? "No byte reader configured" : "No byte writer configured");
+		return {};
+	}
+	int64_t count;
+	try {
+		count = reading ? cx->read_bytes(bytes.data(), bytes.size())
+						: cx->write_bytes(bytes.data(), bytes.size());
+	} catch (const std::exception &) {
+		cx->push_error(reading ? "Byte read failed" : "Byte write failed");
+		return {};
+	}
+	if (count < 0 || static_cast<uint64_t>(count) > bytes.size()) {
+		cx->push_error(reading ? "Byte read failed" : "Byte write failed");
+		return {};
+	}
+	return count;
+}
+
+Variant lib_std_read_bytes(Context *cx, const std::vector<Statement> &args)
+{
+	return transfer_bytes(cx, args, true);
+}
+
+Variant lib_std_write_bytes(Context *cx, const std::vector<Statement> &args)
+{
+	return transfer_bytes(cx, args, false);
+}
+
 Variant lib_std_len(Context *cx, const std::vector<Statement> &args)
 {
 	if (args.size() != 1) {

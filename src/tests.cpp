@@ -1,3 +1,8 @@
+#include <cstdio>
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 #include "tests.h"
 #include <assert.h>
 #include <gtest/gtest.h>
@@ -844,6 +849,79 @@ TEST(Calc, BytesHex)
 		calc(&cx, expr);
 		EXPECT_TRUE(cx.has_error()) << expr;
 	}
+}
+
+TEST(Calc, BytesFileIO)
+{
+	auto close_file = [](std::FILE *f) { std::fclose(f); };
+	std::unique_ptr<std::FILE, decltype(close_file)> file(std::tmpfile(), close_file);
+	ASSERT_TRUE(file);
+	Context cx;
+	cx.write_bytes = [&](const uint8_t *p, size_t n) { return std::fwrite(p, 1, n, file.get()); };
+	cx.read_bytes = [&](uint8_t *p, size_t n) { return std::fread(p, 1, n, file.get()); };
+	auto sent = calc(&cx, R"(write_bytes(unhex("aa00ffbb")[1..3]))");
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	ASSERT_EQ(sent.to_i64(&cx), 2);
+	std::rewind(file.get());
+	auto result = calc(&cx, R"(
+		bytes b=bytes(5,1);
+		i64 n=read_bytes(b[1..4]);
+		i64 eof=read_bytes(b);
+		hex(b);
+	)");
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	EXPECT_EQ(result.to_stdstring(), "0100ff0101");
+	EXPECT_EQ(cx.get_variable("n").to_i64(&cx), 2);
+	EXPECT_EQ(cx.get_variable("eof").to_i64(&cx), 0);
+}
+
+#if defined(__unix__) || defined(__APPLE__)
+TEST(Calc, BytesSocketIO)
+{
+	int fd[2];
+	ASSERT_EQ(socketpair(AF_UNIX, SOCK_DGRAM, 0, fd), 0);
+	Context cx;
+	cx.write_bytes = [&](const uint8_t *p, size_t n) { return send(fd[0], p, n, 0); };
+	cx.read_bytes = [&](uint8_t *p, size_t n) { return recv(fd[1], p, n, MSG_DONTWAIT); };
+	auto result = calc(&cx, R"(
+		bytes b=bytes("abcd");
+		i64 sent=write_bytes(b[1,2]);
+		i64 received=read_bytes(b[2..]);
+		string(b);
+	)");
+	close(fd[0]);
+	close(fd[1]);
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	EXPECT_EQ(result.to_stdstring(), "abbc");
+	EXPECT_EQ(cx.get_variable("sent").to_i64(&cx), 2);
+	EXPECT_EQ(cx.get_variable("received").to_i64(&cx), 2);
+}
+#endif
+
+TEST(Calc, BytesIOContract)
+{
+	Context cx;
+	int calls = 0;
+	cx.write_bytes = [&](const uint8_t *, size_t) { ++calls; return 1; };
+	auto count = calc(&cx, "write_bytes(bytes(0))+write_bytes(bytes(4));");
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	EXPECT_EQ(count.to_i64(&cx), 1);
+	EXPECT_EQ(calls, 1);
+	for (auto code : {"read_bytes(bytes(1))", "write_bytes(bytes(1))", "read_bytes(1)", "write_bytes()"}) {
+		Context missing;
+		calc(&missing, code);
+		EXPECT_TRUE(missing.has_error()) << code;
+	}
+	for (int n : {-1, 2}) {
+		Context bad;
+		bad.read_bytes = [n](uint8_t *, size_t) { return n; };
+		calc(&bad, "read_bytes(bytes(1))");
+		EXPECT_EQ(bad.what_error(), "Byte read failed");
+	}
+	Context failed;
+	failed.write_bytes = [](const uint8_t *, size_t) -> int64_t { throw std::runtime_error("I/O"); };
+	calc(&failed, "write_bytes(bytes(1))");
+	EXPECT_EQ(failed.what_error(), "Byte write failed");
 }
 
 TEST(Calc, PrefixAndPostfix)

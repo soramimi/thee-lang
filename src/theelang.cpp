@@ -16,6 +16,8 @@ std::unordered_map<std::string_view, function_t> const builtin_function_map = {
 { fn_append, lib_std_append },
 { fn_hex, lib_std_hex },
 { fn_unhex, lib_std_unhex },
+{ fn_read_bytes, lib_std_read_bytes },
+{ fn_write_bytes, lib_std_write_bytes },
 { fn_len, lib_std_len },
 { fn_slice, lib_std_slice },
 { fn_print, lib_std_print },
