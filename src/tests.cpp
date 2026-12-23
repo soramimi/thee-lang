@@ -810,6 +810,23 @@ TEST(Calc, BytesCopy)
 	}
 }
 
+TEST(Calc, BytesResizeAndAppend)
+{
+	EXPECT_EQ(calc_string(R"(bytes a=bytes("abc"); bytes v=a[1..]; a=resize(a,1); string(append(a,v));)"), "abc");
+	EXPECT_EQ(calc_string(R"(bytes a=bytes("ab"); string(append(a,a));)"), "abab");
+	EXPECT_EQ(calc_string(R"(string(append(bytes(0),65)))"), "A");
+	EXPECT_EQ(calc_i64("bytes a=bytes(1,9); bytes b=resize(a,3); b[0]++; a[0]*10+b[2];"), 90);
+	EXPECT_EQ(calc_i64("bytes a=bytes(1,9); bytes b=resize(a,1); b[0]++; a[0];"), 9);
+	EXPECT_EQ(calc_i64("len(resize(bytes(1),0))+len(append(bytes(0),bytes(0)));"), 0);
+	EXPECT_EQ(calc_i64("bytes a=bytes(1,1), b=a; a[0]=len(a=append(a,9)); b[0]*10+a[0];"), 21);
+	for (auto expr : {"resize(a,-1)", "resize(a,true)", "append(a,256)", "append(a)", "append(0,1)"}) {
+		Context cx;
+		calc(&cx, std::string("bytes a=bytes(1,7); a=")+expr);
+		ASSERT_TRUE(cx.has_error()) << expr;
+		EXPECT_EQ(std::get<ByteArray>(cx.get_variable("a").value).at(0), 7);
+	}
+}
+
 TEST(Calc, PrefixAndPostfix)
 {
 	struct Case { const char *expr; int result, stored; };

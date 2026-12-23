@@ -184,6 +184,66 @@ Variant lib_std_copy(Context *cx, const std::vector<Statement> &args)
 	return static_cast<int64_t>(count);
 }
 
+static Variant resized_bytes(Context *cx, const std::vector<Statement> &args, bool append)
+{
+	if (args.size() != 2) {
+		cx->push_error(append ? "append() takes two arguments" : "resize() takes two arguments");
+		return {};
+	}
+	auto src = eval_argument(cx, args[0]);
+	if (cx->has_error()) return {};
+	if (!src.is_bytes()) {
+		cx->push_error(append ? "append() requires bytes" : "resize() requires bytes");
+		return {};
+	}
+	auto const &in = std::get<ByteArray>(src.value);
+	auto arg = eval_argument(cx, args[1]);
+	if (cx->has_error()) return {};
+	if (!args[1].instructions.empty()) cx->location = args[1].instructions.front().location;
+	auto tail = std::get_if<ByteArray>(&arg.value);
+	uint8_t byte = 0;
+	int64_t length;
+	if (append) {
+		if (!tail) {
+			auto value = convert_byte(cx, arg);
+			if (!value) return {};
+			byte = *value;
+		}
+		size_t extra = tail ? tail->size() : 1;
+		if (extra > INT64_MAX - in.size()) {
+			cx->push_error("Invalid bytes length");
+			return {};
+		}
+		length = static_cast<int64_t>(in.size()) + static_cast<int64_t>(extra);
+	} else {
+		if (!arg.is_i64()) {
+			cx->push_error("resize() length must be i64");
+			return {};
+		}
+		length = std::get<int64_t>(arg.value);
+	}
+	auto result = make_bytes(cx, length, 0);
+	if (cx->has_error()) return {};
+	auto &out = std::get<ByteArray>(result.value);
+	auto count = std::min(in.size(), out.size());
+	if (count) std::memcpy(out.data(), in.data(), count);
+	if (append) {
+		if (!tail) out.set(count, byte);
+		else if (tail->size()) std::memcpy(out.data() + count, tail->data(), tail->size());
+	}
+	return result;
+}
+
+Variant lib_std_resize(Context *cx, const std::vector<Statement> &args)
+{
+	return resized_bytes(cx, args, false);
+}
+
+Variant lib_std_append(Context *cx, const std::vector<Statement> &args)
+{
+	return resized_bytes(cx, args, true);
+}
+
 Variant lib_std_len(Context *cx, const std::vector<Statement> &args)
 {
 	if (args.size() != 1) {
