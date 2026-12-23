@@ -1376,16 +1376,20 @@ std::shared_ptr<Block> require_block(Context *cx, std::string_view *s)
 	return block;
 }
 
+static bool check_byte_index(Context *cx, const ByteArray &array, uint64_t index)
+{
+	if (index < array.size()) return true;
+	cx->push_error("Byte index out of range");
+	return false;
+}
+
 struct LValue {
 	std::variant<std::shared_ptr<Variable>, ByteRef> target;
 
 	Variant read(Context *cx) const
 	{
 		if (auto ref = std::get_if<ByteRef>(&target)) {
-			if (ref->offset >= ref->array.size()) {
-				cx->push_error("Byte index out of range");
-				return {};
-			}
+			if (!check_byte_index(cx, ref->array, ref->offset)) return {};
 			return int64_t(ref->array.at(ref->offset));
 		}
 		return std::get<std::shared_ptr<Variable>>(target)->value;
@@ -1394,6 +1398,8 @@ struct LValue {
 	Variant write(Context *cx, const Variant &value)
 	{
 		if (auto ref = std::get_if<ByteRef>(&target)) {
+			// Recheck after RHS evaluation, before modifying shared storage.
+			if (!check_byte_index(cx, ref->array, ref->offset)) return {};
 			auto byte = convert_byte(cx, value);
 			if (!byte) return {};
 			ref->array.set(ref->offset, *byte);
@@ -1415,6 +1421,7 @@ static std::optional<LValue> resolve_lvalue(Context *cx, const Variant &v)
 		if (variable) return LValue{variable};
 		cx->push_error("Undefined variable: " + symbol->name);
 	} else if (auto ref = std::get_if<ByteRef>(&v.value)) {
+		if (!check_byte_index(cx, ref->array, ref->offset)) return std::nullopt;
 		return LValue{*ref};
 	} else {
 		cx->push_error("Left-hand side of assignment must be a variable");
@@ -1629,10 +1636,8 @@ static Variant eval_subscript(Context *cx, const Variant &source, const Subscrip
 		}
 		auto index = bound(*sub.start, "Index");
 		if (!index) return {};
-		if (*index < 0 || uint64_t(*index) >= array->size()) {
-			cx->push_error("Byte index out of range");
-			return {};
-		}
+		// A negative i64 converted to uint64_t exceeds every valid bytes length.
+		if (!check_byte_index(cx, *array, static_cast<uint64_t>(*index))) return {};
 		return ByteRef{*array, static_cast<size_t>(*index)};
 	}
 	auto view = owner.to_strview();
@@ -2015,6 +2020,7 @@ EvalStatus eval_statement(Context *cx, const Statement &st, Variant *left)
 			return Error;
 		}
 		if (target) {
+			cx->location = f.location;
 			*left = target->write(cx, *left);
 			if (cx->has_error()) return Error;
 		}

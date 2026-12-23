@@ -65,6 +65,7 @@ Variant lib_std_bytes(Context *cx, const std::vector<Statement> &args)
 		return {};
 	}
 	auto length = eval_argument(cx, args.front());
+	cx->location = args.front().instructions.front().location;
 	if (cx->has_error()) return {};
 	if (!length.is_i64() || std::get<int64_t>(length.value) < 0) {
 		cx->push_error("bytes() length must be a non-negative i64");
@@ -74,6 +75,7 @@ Variant lib_std_bytes(Context *cx, const std::vector<Statement> &args)
 	if (args.size() == 2) {
 		auto value = eval_argument(cx, args[1]);
 		if (cx->has_error()) return {};
+		cx->location = args[1].instructions.front().location;
 		auto byte = convert_byte(cx, value);
 		if (!byte) return {};
 		initial = *byte;
