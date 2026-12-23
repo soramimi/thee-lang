@@ -8,6 +8,8 @@ std::unordered_map<std::string_view, function_t> const builtin_function_map = {
 { fn_sqrt, lib_math_sqrt },
 { fn_hypot, lib_math_hypot },
 { kw_bytes, lib_std_bytes },
+{ fn_clone, lib_std_clone },
+{ fn_fill, lib_std_fill },
 { fn_len, lib_std_len },
 { fn_slice, lib_std_slice },
 { fn_print, lib_std_print },
@@ -1869,6 +1871,10 @@ EvalStatus eval_statement(Context *cx, const Statement &st, Variant *left)
 				} else {
 					auto it = builtin_function_map.find(func->symbol);
 					if (it != builtin_function_map.end()) {
+						if (it->second == lib_std_fill && !func->standalone) {
+							cx->push_error("Void function used as a value: fill");
+							return Error;
+						}
 						right = it->second(cx, func->args);
 					} else {
 						cx->push_error("Unknown function: " + func->symbol);

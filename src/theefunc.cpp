@@ -62,6 +62,46 @@ std::string sprint_(Context *cx, const std::vector<Statement> &args, bool ln)
 	return line;
 }
 
+Variant lib_std_clone(Context *cx, const std::vector<Statement> &args)
+{
+	if (args.size() != 1) {
+		cx->push_error("clone() takes exactly one argument");
+		return {};
+	}
+	auto source = eval_argument(cx, args[0]);
+	if (cx->has_error()) return {};
+	if (!source.is_bytes()) {
+		cx->push_error("clone() requires bytes");
+		return {};
+	}
+	try {
+		return std::get<ByteArray>(source.value).clone();
+	} catch (const std::bad_alloc &) {
+		cx->push_error("Cannot allocate bytes");
+		return {};
+	}
+}
+
+Variant lib_std_fill(Context *cx, const std::vector<Statement> &args)
+{
+	if (args.size() != 2) {
+		cx->push_error("fill() takes exactly two arguments");
+		return {};
+	}
+	auto target = eval_argument(cx, args[0]);
+	if (cx->has_error()) return {};
+	if (!target.is_bytes()) {
+		cx->push_error("fill() requires bytes as its first argument");
+		return {};
+	}
+	auto value = eval_argument(cx, args[1]);
+	if (cx->has_error()) return {};
+	if (!args[1].instructions.empty()) cx->location = args[1].instructions.front().location;
+	auto byte = convert_byte(cx, value);
+	if (byte) std::get<ByteArray>(target.value).fill(*byte);
+	return {};
+}
+
 Variant lib_std_bytes(Context *cx, const std::vector<Statement> &args)
 {
 	if (args.size() != 1 && args.size() != 2) {

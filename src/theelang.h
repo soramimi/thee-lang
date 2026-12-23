@@ -178,6 +178,13 @@ public:
 
 	size_t size() const { return storage_->size(); }
 	uint8_t at(size_t index) const { return storage_->at(index); }
+	void fill(uint8_t value) { std::fill(storage_->begin(), storage_->end(), value); }
+	ByteArray clone() const
+	{
+		ByteArray copy(size());
+		std::copy(storage_->begin(), storage_->end(), copy.storage_->begin());
+		return copy;
+	}
 	void set(size_t index, uint8_t value) { storage_->at(index) = value; }
 };
 
@@ -372,6 +379,8 @@ bool is_reserved_name(std::string_view name);
 
 static constexpr std::string_view fn_sqrt = "sqrt";
 static constexpr std::string_view fn_hypot = "hypot";
+static constexpr std::string_view fn_clone = "clone";
+static constexpr std::string_view fn_fill = "fill";
 static constexpr std::string_view fn_len = "len";
 static constexpr std::string_view fn_slice = "slice";
 static constexpr std::string_view fn_print = "print";

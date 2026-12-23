@@ -687,6 +687,18 @@ TEST(Calc, BytesFunctionValues)
 	}
 }
 
+TEST(Calc, BytesCloneAndFill)
+{
+	EXPECT_EQ(calc_i64("bytes a=bytes(2,4), b=a, c=clone(a); fill(b,7); a[1]*10+c[1];"), 74);
+	EXPECT_EQ(calc_i64("bytes a; fill(a,true); len(clone(a));"), 0);
+	for (auto expr : {"clone()", "clone(1)", "fill(b)", "fill(b,256)", "fill(1,2)", "auto x=fill(b,2);"}) {
+		Context cx;
+		calc(&cx, std::string("bytes b=bytes(1,7); ")+expr);
+		ASSERT_TRUE(cx.has_error()) << expr;
+		EXPECT_EQ(std::get<ByteArray>(cx.get_variable("b").value).at(0), 7);
+	}
+}
+
 TEST(Calc, PrefixAndPostfix)
 {
 	struct Case { const char *expr; int result, stored; };
