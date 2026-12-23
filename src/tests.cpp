@@ -729,6 +729,58 @@ TEST(Calc, BytesEquality)
 	}
 }
 
+TEST(Calc, BytesUpdateLifetime)
+{
+	EXPECT_EQ(calc_i64(R"(
+		bytes a=bytes(1,3), original=a;
+		func i64 change() { a=bytes(1,9); return 4; }
+		a[0]+=change();
+		original[0]*10+a[0];
+	)"), 79);
+	EXPECT_EQ(calc_i64(R"(
+		bytes a=bytes(1,3), original=a;
+		func i64 index() { a=bytes(1,9); return 0; }
+		auto old=a[index()]++;
+		old*100+original[0]*10+a[0];
+	)"), 349);
+	EXPECT_EQ(calc_i64(R"(
+		bytes a=bytes(1,3), original=a;
+		func i64 change() { a=bytes(1,9); return 4; }
+		fill(a,change());
+		original[0]*10+a[0];
+	)"), 49);
+	EXPECT_EQ(calc_i64("bytes a=bytes(1,1); false && ++a[0]; true || a[0]--; a[0] + a[0]++;"), 2);
+}
+
+TEST(Calc, BytesUpdateDiagnostics)
+{
+	for (auto expr : {"++b[0]", "b[0]++", "b[0]+=1"}) {
+		Context cx;
+		calc(&cx, std::string("bytes b=bytes(1,255);\n")+expr);
+		EXPECT_EQ(cx.diagnostic(), std::string(expr[0]=='+' ? "2:1" : "2:5")+": Byte value out of range (0..255)");
+	}
+	Context cx;
+	calc(&cx, "bytes b=bytes(1); i64 i=0; b[1]+=i++;");
+	EXPECT_EQ(cx.what_error(), "Byte index out of range");
+	EXPECT_EQ(cx.get_variable("i").to_i64(&cx), 0);
+}
+
+TEST(Calc, BytesReturnAndCopy)
+{
+	Context cx;
+	auto result = calc(&cx, R"(
+		func bytes local() { bytes b=bytes("A\u0000B"); return b; }
+		bytes a=local(), b=clone(a);
+		fill(b,255);
+		auto text=string(a);
+		a[2]++;
+		(a!=bytes(text)) && (b==bytes(3,255)) && !(a==b) && !(local()!=bytes(text));
+	)");
+	ASSERT_TRUE(result.is_bool()) << cx.diagnostic();
+	EXPECT_TRUE(std::get<bool>(result.value));
+	EXPECT_EQ(cx.get_variable("text").to_stdstring(), std::string("A\0B",3));
+}
+
 TEST(Calc, PrefixAndPostfix)
 {
 	struct Case { const char *expr; int result, stored; };
