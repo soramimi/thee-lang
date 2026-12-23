@@ -361,6 +361,7 @@ static constexpr std::string_view kw_false = "false";
 static constexpr std::string_view kw_i64 = "i64";
 static constexpr std::string_view kw_string = "string";
 static constexpr std::string_view kw_strview = "strview";
+static constexpr std::string_view kw_bytes = "bytes";
 static constexpr std::string_view kw_auto = "auto";
 static constexpr std::string_view kw_void = "void";
 

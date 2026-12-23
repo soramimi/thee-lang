@@ -92,6 +92,7 @@ std::string Context::what_error() const
 
 static std::optional<VariableType> infer_type(Context *cx, const Variant &value)
 {
+	if (value.is_bytes()) return VariableType::Bytes;
 	if (value.is_bool()) return VariableType::Bool;
 	if (value.is_i64()) return VariableType::I64;
 	if (value.is_f64()) return VariableType::F64;
@@ -166,6 +167,10 @@ StringView Variant::to_strview() const
 
 double Variant::to_f64(Context *cx) const
 {
+	if (is_bytes()) {
+		cx->push_error("Cannot convert bytes to f64");
+		return 0;
+	}
 	if (is_bool()) return std::get<bool>(value) ? 1.0 : 0.0;
 	if (is_f64()) {
 		return std::get<double>(value);
@@ -528,7 +533,7 @@ int parse_string(Context *cx, const char *begin, const char *end, std::string *o
 
 bool is_type_name(std::string_view sym)
 {
-	return sym == kw_bool || sym == kw_f64 || sym == kw_i64 || sym == kw_string || sym == kw_strview || sym == kw_auto;
+	return sym == kw_bool || sym == kw_f64 || sym == kw_i64 || sym == kw_string || sym == kw_strview || sym == kw_bytes || sym == kw_auto;
 }
 
 bool is_reserved_name(std::string_view name)
@@ -550,6 +555,7 @@ bool is_reserved_name(std::string_view name)
 		kw_i64,
 		kw_string,
 		kw_strview,
+		kw_bytes,
 		kw_auto,
 		kw_void,
 		"NaN",
@@ -1253,6 +1259,8 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 			} else if (sym == kw_string) {
 				def->type = VariableType::String;
 				initial = std::string();
+			} else if (sym == kw_bytes) {
+				def->type = VariableType::Bytes;
 			} else if (sym == kw_strview) {
 				def->type = VariableType::StringView;
 				initial = std::string();
@@ -1401,6 +1409,11 @@ std::optional<Variant> convert_value(Context *cx, VariableType type, const Varia
 {
 	if (!value.validate_text(cx)) return std::nullopt;
 	Variant result;
+	if (type == VariableType::Bytes || value.is_bytes()) {
+		if (type == VariableType::Bytes && value.is_bytes()) return value;
+		cx->push_error("Cannot implicitly convert between bytes and other types");
+		return std::nullopt;
+	}
 	if (type == VariableType::Bool) {
 		result = boolean_cast(cx, value);
 	} else if (type == VariableType::F64) {
@@ -1655,7 +1668,8 @@ EvalStatus eval_statement(Context *cx, const Statement &st, Variant *left)
 				cx->push_error("Variable already declared: " + def->name);
 				return Error;
 			}
-			Variant v = rvalue(cx, *def->value);
+			Variant v = def->type == VariableType::Bytes && def->value->is_monostate()
+				? Variant(ByteArray{}) : rvalue(cx, *def->value);
 			if (cx->has_error()) return Error;
 			// Infer per execution. A shared declaration can initialize different calls.
 			auto type = def->type;
@@ -1809,7 +1823,7 @@ EvalStatus eval_statement(Context *cx, const Statement &st, Variant *left)
 		if (op == op_assign) {
 			*left = rvalue(cx, right);
 			if (cx->has_error()) return Error;
-		} else if (left->is_monostate() && op == op_add && (right.is_bool() || right.is_string() || right.is_strview())) {
+		} else if (left->is_monostate() && op == op_add && (right.is_bytes() || right.is_bool() || right.is_string() || right.is_strview())) {
 			*left = std::move(right);
 		} else if (left->is_bool() && right.is_bool() && (op == op_eq || op == op_ne)) {
 			bool equal = std::get<bool>(left->value) == std::get<bool>(right.value);
