@@ -1376,6 +1376,52 @@ std::shared_ptr<Block> require_block(Context *cx, std::string_view *s)
 	return block;
 }
 
+struct LValue {
+	std::variant<std::shared_ptr<Variable>, ByteRef> target;
+
+	Variant read(Context *cx) const
+	{
+		if (auto ref = std::get_if<ByteRef>(&target)) {
+			if (ref->offset >= ref->array.size()) {
+				cx->push_error("Byte index out of range");
+				return {};
+			}
+			return int64_t(ref->array.at(ref->offset));
+		}
+		return std::get<std::shared_ptr<Variable>>(target)->value;
+	}
+
+	Variant write(Context *cx, const Variant &value)
+	{
+		if (auto ref = std::get_if<ByteRef>(&target)) {
+			auto byte = convert_byte(cx, value);
+			if (!byte) return {};
+			ref->array.set(ref->offset, *byte);
+			return int64_t(*byte);
+		}
+		auto &variable = *std::get<std::shared_ptr<Variable>>(target);
+		auto converted = convert_value(cx, variable.type, value);
+		if (!converted) return {};
+		variable.value = std::move(*converted);
+		return variable.value;
+	}
+};
+
+static std::optional<LValue> resolve_lvalue(Context *cx, const Variant &v)
+{
+	if (auto symbol = std::get_if<Symbol>(&v.value)) {
+		auto variable = symbol->lvalue.lock();
+		if (!variable) variable = cx->find_variable(symbol->name);
+		if (variable) return LValue{variable};
+		cx->push_error("Undefined variable: " + symbol->name);
+	} else if (auto ref = std::get_if<ByteRef>(&v.value)) {
+		return LValue{*ref};
+	} else {
+		cx->push_error("Left-hand side of assignment must be a variable");
+	}
+	return std::nullopt;
+}
+
 Variant rvalue(Context *cx, const Variant &v)
 {
 	if (auto p = std::get_if<std::shared_ptr<Statement>>(&v.value)) {
@@ -1384,13 +1430,10 @@ Variant rvalue(Context *cx, const Variant &v)
 		return rvalue(cx, ret);
 	}
 	Variant result;
-	if (auto symbol = std::get_if<Symbol>(&v.value)) {
-		auto variable = cx->find_variable(symbol->name);
-		if (!variable) {
-			cx->push_error("Undefined variable: " + symbol->name);
-			return {};
-		}
-		result = variable->value;
+	if (v.is_symbol()) {
+		auto target = resolve_lvalue(cx, v);
+		if (!target) return {};
+		result = target->read(cx);
 	} else {
 		result = v;
 	}
@@ -1620,16 +1663,13 @@ static std::optional<bool> compare_values(const Operator &op, T x, T y)
 
 static EvalStatus eval_update(Context *cx, const Statement::Instruction &instruction, Variant *result)
 {
-	auto const &name = std::get<Symbol>(instruction.operand.value).name;
-	auto variable = cx->find_variable(name);
-	if (!variable) {
-		cx->push_error("Undefined variable: " + name);
-		return Error;
-	}
+	auto target = resolve_lvalue(cx, instruction.operand);
+	if (!target) return Error;
 	auto const &op = instruction.op;
 	bool increment = op == op_pre_inc || op == op_post_inc;
 	bool prefix = op == op_pre_inc || op == op_pre_dec;
-	auto &value = variable->value;
+	auto value = target->read(cx);
+	if (cx->has_error()) return Error;
 	Variant next;
 	if (value.is_i64()) {
 		auto old = std::get<int64_t>(value.value);
@@ -1647,8 +1687,9 @@ static EvalStatus eval_update(Context *cx, const Statement::Instruction &instruc
 		cx->push_error("++ and -- require an i64 or f64 variable");
 		return Error;
 	}
-	*result = prefix ? next : value;
-	value = std::move(next);
+	auto stored = target->write(cx, next);
+	if (cx->has_error()) return Error;
+	*result = prefix ? stored : value;
 	return Normal;
 }
 
@@ -1757,25 +1798,19 @@ EvalStatus eval_statement(Context *cx, const Statement &st, Variant *left)
 			continue;
 		}
 		// Resolve the target once, before evaluating the right-hand side.
-		std::shared_ptr<Variable> target;
+		std::optional<LValue> target;
 		auto compound = compound_operation(f.op);
 		if (f.op == op_assign || !compound.empty()) {
-			auto symbol = std::get_if<Symbol>(&left->value);
-			if (!symbol) {
-				cx->push_error("Left-hand side of assignment must be a variable");
-				return Error;
-			}
-			target = symbol->lvalue.lock();
-			if (!target) {
-				cx->push_error("Undefined variable: " + symbol->name);
-				return Error;
-			}
+			target = resolve_lvalue(cx, *left);
+			if (!target) return Error;
 			if (!compound.empty()) {
-				if (target->value.is_monostate()) {
-					cx->push_error("Uninitialized variable: " + symbol->name);
+				auto value = target->read(cx);
+				if (cx->has_error()) return Error;
+				if (value.is_monostate()) {
+					cx->push_error("Uninitialized variable: " + std::get<Symbol>(left->value).name);
 					return Error;
 				}
-				*left = target->value;
+				*left = std::move(value);
 			}
 		} else if (left->is_symbol()) {
 			// Snapshot the left operand before the right operand can change it.
@@ -1966,10 +2001,8 @@ EvalStatus eval_statement(Context *cx, const Statement &st, Variant *left)
 			return Error;
 		}
 		if (target) {
-			auto converted = convert_value(cx, target->type, *left);
-			if (!converted) return Error;
-			target->value = *converted;
-			*left = target->value;
+			*left = target->write(cx, *left);
+			if (cx->has_error()) return Error;
 		}
 	}
 	return Normal;
