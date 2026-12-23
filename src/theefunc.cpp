@@ -159,6 +159,31 @@ Variant lib_std_bytes(Context *cx, const std::vector<Statement> &args)
 	return make_bytes(cx, std::get<int64_t>(source.value), initial);
 }
 
+Variant lib_std_copy(Context *cx, const std::vector<Statement> &args)
+{
+	if (args.size() != 2) {
+		cx->push_error("copy() takes exactly two arguments");
+		return {};
+	}
+	auto dst = eval_argument(cx, args[0]);
+	if (cx->has_error()) return {};
+	if (!dst.is_bytes()) {
+		cx->push_error("copy() destination must be bytes");
+		return {};
+	}
+	auto src = eval_argument(cx, args[1]);
+	if (cx->has_error()) return {};
+	if (!src.is_bytes()) {
+		cx->push_error("copy() source must be bytes");
+		return {};
+	}
+	auto &out = std::get<ByteArray>(dst.value);
+	auto const &in = std::get<ByteArray>(src.value);
+	auto count = std::min(out.size(), in.size());
+	if (count) std::memmove(out.data(), in.data(), count);
+	return static_cast<int64_t>(count);
+}
+
 Variant lib_std_len(Context *cx, const std::vector<Statement> &args)
 {
 	if (args.size() != 1) {

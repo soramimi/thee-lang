@@ -419,6 +419,7 @@ static constexpr std::string_view fn_sqrt = "sqrt";
 static constexpr std::string_view fn_hypot = "hypot";
 static constexpr std::string_view fn_clone = "clone";
 static constexpr std::string_view fn_fill = "fill";
+static constexpr std::string_view fn_copy = "copy";
 static constexpr std::string_view fn_len = "len";
 static constexpr std::string_view fn_slice = "slice";
 static constexpr std::string_view fn_print = "print";

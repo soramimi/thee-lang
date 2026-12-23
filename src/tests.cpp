@@ -796,6 +796,20 @@ TEST(Calc, BytesSlices)
 	}
 }
 
+TEST(Calc, BytesCopy)
+{
+	EXPECT_EQ(calc_string(R"(bytes b=bytes("abcd"); copy(b[1..],b); string(b);)"), "aabc");
+	EXPECT_EQ(calc_string(R"(bytes b=bytes("abcd"); copy(b,b[1..]); string(b);)"), "bcdd");
+	EXPECT_EQ(calc_i64("bytes a=bytes(4); copy(a,a)+copy(a[2..],a)+copy(a,bytes(0));"), 6);
+	EXPECT_EQ(calc_i64("bytes b=bytes(1); i64 i=0; copy(b,bytes(1,++i)); b[0]*10+i;"), 11);
+	for (auto expr : {"copy(1,i++)", "copy(bytes(1),1)", "copy(bytes(1))"}) {
+		Context cx;
+		calc(&cx, std::string("i64 i=0; ")+expr);
+		EXPECT_TRUE(cx.has_error());
+		EXPECT_EQ(cx.get_variable("i").to_i64(&cx), 0);
+	}
+}
+
 TEST(Calc, PrefixAndPostfix)
 {
 	struct Case { const char *expr; int result, stored; };

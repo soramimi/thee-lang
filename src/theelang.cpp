@@ -11,6 +11,7 @@ std::unordered_map<std::string_view, function_t> const builtin_function_map = {
 { kw_string, lib_std_string },
 { fn_clone, lib_std_clone },
 { fn_fill, lib_std_fill },
+{ fn_copy, lib_std_copy },
 { fn_len, lib_std_len },
 { fn_slice, lib_std_slice },
 { fn_print, lib_std_print },
