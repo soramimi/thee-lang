@@ -2098,7 +2098,7 @@ std::optional<Function> parse_function_definition(Context *cx, std::string_view 
 	int n = parse_symbol(cx, s, &type);
 	auto return_type = function_value_type(type);
 	if (!return_type && type != kw_void) {
-		cx->push_error("Expected return type (void, bool, i64, f64, string or strview)");
+		cx->push_error("Expected return type (void, bool, i64, f64, string, strview or bytes)");
 		return std::nullopt;
 	}
 	s.remove_prefix(n);

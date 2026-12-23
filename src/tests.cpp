@@ -666,6 +666,27 @@ TEST(Calc, BytesUpdates)
 	}
 }
 
+TEST(Calc, BytesFunctionValues)
+{
+	EXPECT_EQ(calc_i64(R"(
+		func bytes change(bytes a) {
+			a[0]=7;
+			a=bytes(2,8);
+			return a;
+		}
+		bytes b=bytes(1);
+		auto c=change(b);
+		b[0]*10+c[1];
+	)"), 78);
+	EXPECT_EQ(calc_i64("func bytes id(bytes a){return a;} bytes b=bytes(1); id(b)[0]++; b[0];"), 1);
+	for (auto code : {"func bytes f(){return 1;} f();", "func bytes f(){} f();",
+					  "func void f(bytes b){} f(1);", "func i64 f(){return bytes(1);} f();"}) {
+		Context cx;
+		calc(&cx, code);
+		EXPECT_TRUE(cx.has_error()) << code;
+	}
+}
+
 TEST(Calc, PrefixAndPostfix)
 {
 	struct Case { const char *expr; int result, stored; };

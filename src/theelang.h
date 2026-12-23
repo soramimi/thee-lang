@@ -593,6 +593,7 @@ static inline std::optional<VariableType> function_value_type(std::string_view t
 	if (type == kw_f64) return VariableType::F64;
 	if (type == kw_string) return VariableType::String;
 	if (type == kw_strview) return VariableType::StringView;
+	if (type == kw_bytes) return VariableType::Bytes;
 	return std::nullopt;
 }
 
