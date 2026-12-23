@@ -187,6 +187,10 @@ public:
 		if (storage_->empty()) return {};
 		return std::string(reinterpret_cast<const char *>(storage_->data()), size());
 	}
+	bool operator==(const ByteArray &other) const
+	{
+		return storage_ == other.storage_ || *storage_ == *other.storage_;
+	}
 	void fill(uint8_t value) { std::fill(storage_->begin(), storage_->end(), value); }
 	ByteArray clone() const
 	{

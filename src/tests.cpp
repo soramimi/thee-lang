@@ -713,6 +713,22 @@ TEST(Calc, BytesTextConversion)
 	}
 }
 
+TEST(Calc, BytesEquality)
+{
+	for (auto expr : {"bytes(0)==bytes(0)", "bytes(1)!=bytes(2)", "bytes(2,255)==bytes(2,255)",
+					  "bytes a=bytes(2); a==clone(a);", "bytes a=bytes(2); a[1]=1; a!=bytes(2);"}) {
+		Context cx;
+		auto result = calc(&cx, expr);
+		ASSERT_TRUE(result.is_bool()) << expr << cx.diagnostic();
+		EXPECT_TRUE(std::get<bool>(result.value)) << expr;
+	}
+	for (auto expr : {"bytes(1)<bytes(2)", "bytes(1)==1", R"(bytes(0)!="")"}) {
+		Context cx;
+		calc(&cx, expr);
+		EXPECT_TRUE(cx.has_error()) << expr;
+	}
+}
+
 TEST(Calc, PrefixAndPostfix)
 {
 	struct Case { const char *expr; int result, stored; };

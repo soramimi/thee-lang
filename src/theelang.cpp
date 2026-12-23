@@ -1946,6 +1946,9 @@ EvalStatus eval_statement(Context *cx, const Statement &st, Variant *left)
 			if (cx->has_error()) return Error;
 		} else if (left->is_monostate() && op == op_add && (right.is_byte_ref() || right.is_bytes() || right.is_bool() || right.is_string() || right.is_strview())) {
 			*left = std::move(right);
+		} else if (left->is_bytes() && right.is_bytes() && (op == op_eq || op == op_ne)) {
+			bool equal = std::get<ByteArray>(left->value) == std::get<ByteArray>(right.value);
+			left->value = op == op_eq ? equal : !equal;
 		} else if (left->is_bool() && right.is_bool() && (op == op_eq || op == op_ne)) {
 			bool equal = std::get<bool>(left->value) == std::get<bool>(right.value);
 			left->value = op == op_eq ? equal : !equal;
