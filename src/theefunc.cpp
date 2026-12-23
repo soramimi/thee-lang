@@ -43,6 +43,10 @@ std::string sprint_(Context *cx, const std::vector<Statement> &args, bool ln)
 	for (size_t i = 0; i < args.size(); i++) {
 		Variant arg = eval_argument(cx, args[i]);
 		if (cx->has_error()) return {};
+		if (arg.is_bytes()) {
+			cx->push_error("Cannot implicitly format bytes as text");
+			return {};
+		}
 		if (i != 0) {
 			line += ' ';
 		}
@@ -65,7 +69,7 @@ Variant lib_std_bytes(Context *cx, const std::vector<Statement> &args)
 		return {};
 	}
 	auto length = eval_argument(cx, args.front());
-	cx->location = args.front().instructions.front().location;
+	if (!args.front().instructions.empty()) cx->location = args.front().instructions.front().location;
 	if (cx->has_error()) return {};
 	if (!length.is_i64() || std::get<int64_t>(length.value) < 0) {
 		cx->push_error("bytes() length must be a non-negative i64");
@@ -75,7 +79,7 @@ Variant lib_std_bytes(Context *cx, const std::vector<Statement> &args)
 	if (args.size() == 2) {
 		auto value = eval_argument(cx, args[1]);
 		if (cx->has_error()) return {};
-		cx->location = args[1].instructions.front().location;
+		if (!args[1].instructions.empty()) cx->location = args[1].instructions.front().location;
 		auto byte = convert_byte(cx, value);
 		if (!byte) return {};
 		initial = *byte;
@@ -118,6 +122,7 @@ Variant lib_std_slice(Context *cx, const std::vector<Statement> &args)
 		cx->push_error("slice() argument " + std::to_string(i + 1) + ": " + message);
 	};
 	auto type_name = [](Variant const &v) -> std::string {
+		if (v.is_bytes()) return "bytes";
 		if (v.is_bool()) return "bool";
 		if (v.is_i64()) return "i64";
 		if (v.is_f64()) return "f64";
@@ -202,6 +207,10 @@ std::string printf_(Context *cx, const std::vector<Statement> &args)
 	for (size_t i = 1; i < args.size(); i++) {
 		Variant arg = eval_argument(cx, args[i]);
 		if (cx->has_error()) return {};
+		if (arg.is_bytes()) {
+			cx->push_error("Cannot implicitly format bytes as text");
+			return {};
+		}
 		// Non-string format specifiers may require a NUL-terminated argument.
 		f.arg(arg.to_stdstring());
 	}

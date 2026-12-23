@@ -511,6 +511,123 @@ TEST(Calc, SubscriptDiagnostics)
 	}
 }
 
+TEST(Calc, BytesConstruction)
+{
+	EXPECT_EQ(calc_i64("bytes a, b=bytes(0); len(a)+len(b);"), 0);
+	EXPECT_EQ(calc_i64("bytes a=bytes(4); len(a)+a[0]+a[3];"), 4);
+	EXPECT_EQ(calc_i64("bytes(2,255)[1]"), 255);
+	EXPECT_EQ(calc_i64("len(bytes /* size */ (3, true))"), 3);
+	EXPECT_EQ(calc_i64("i64 i=1; auto b=bytes(i++,i++); len(b)*100+b[0]*10+i;"), 123);
+	Context cx;
+	auto value = calc(&cx, "bytes(1, 42.9);");
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	ASSERT_TRUE(value.is_bytes());
+	EXPECT_EQ(std::get<ByteArray>(value.value).at(0), 42);
+}
+
+TEST(Calc, BytesSharingAndValues)
+{
+	Context cx;
+	auto value = calc(&cx, R"(
+		bytes a=bytes(2), b=a;
+		auto c=b;
+		c[0]=255;
+		auto x=a[0];
+		auto y=(b[0]=42.9);
+		c=bytes(1, 17);
+		a[1]=true;
+		b[1]+c[0]+a[0];
+	)");
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	ASSERT_TRUE(value.is_i64());
+	EXPECT_EQ(value.to_i64(&cx), 60);
+	ASSERT_TRUE(cx.get_variable("x").is_i64());
+	EXPECT_EQ(cx.get_variable("x").to_i64(&cx), 255);
+	ASSERT_TRUE(cx.get_variable("y").is_i64());
+	EXPECT_EQ(cx.get_variable("y").to_i64(&cx), 42);
+	EXPECT_EQ(calc_i64("bytes a=bytes(2); a[0]=a[1]=123; a[0]+a[1];"), 246);
+	EXPECT_EQ(calc_i64("bytes a=bytes(2); a[0]=a[1]; a[0];"), 0);
+}
+
+TEST(Calc, BytesEvaluationOrder)
+{
+	EXPECT_EQ(calc_i64("bytes b=bytes(1); i64 i=0; b[i++]=i; i*10+b[0];"), 11);
+	EXPECT_EQ(calc_i64("bytes b=bytes(1,2); b[0]+(b[0]=7);"), 9);
+	EXPECT_EQ(calc_i64(R"(
+		bytes a=bytes(1), b=a;
+		func i64 change() { a=bytes(2); return 42; }
+		a[0]=change();
+		a[0]*100+b[0];
+	)"), 42);
+	EXPECT_EQ(calc_i64(R"(
+		bytes a=bytes(1,8);
+		func i64 index() { a=bytes(1,3); return 0; }
+		a[index()]*10+a[0];
+	)"), 83);
+	EXPECT_EQ(calc_i64("bytes b=bytes(1); false && b[-1]; true ? b[0] : b[1];"), 0);
+}
+
+TEST(Calc, BytesInvalidConstructionAndTypes)
+{
+	for (auto code : {"bytes()", "bytes(1,2,3)", "bytes(-1)", "bytes(false)", "bytes(1.0)",
+					  "bytes(1,-1)", "bytes(1,256)", "bytes(1,Infinity)", "bytes(1,NaN)",
+					  R"(bytes(1,"1"))", "bytes(0,bytes(0))", "bytes bytes;", "i64 bytes;",
+					  "bytes b=1;", "auto a=bytes(2); a=1;", "auto x=1; x=bytes(1);",
+					  "print(bytes(1))", R"(sprintf("%s",bytes(1)))", "slice(bytes(1),0,1)",
+					  "string x=bytes(1);", "bytes b; b[0];", "bytes(1)[..]", "bytes(1)[0,1]"}) {
+		Context cx;
+		calc(&cx, code);
+		EXPECT_TRUE(cx.has_error()) << code;
+	}
+}
+
+TEST(Calc, BytesAllocationErrors)
+{
+	Context cx;
+	auto value = make_bytes(&cx, 1, 0, [](size_t, uint8_t) -> ByteArray {
+		throw std::bad_alloc{};
+	});
+	EXPECT_TRUE(value.is_monostate());
+	EXPECT_EQ(cx.what_error(), "Cannot allocate bytes");
+
+	Context large;
+	value = make_bytes(&large, INT64_MAX, 0, [](size_t, uint8_t) -> ByteArray {
+		throw std::length_error("too large");
+	});
+	EXPECT_TRUE(value.is_monostate());
+	EXPECT_EQ(large.what_error(), "Invalid bytes length");
+}
+
+TEST(Calc, BytesIndexErrors)
+{
+	for (auto expr : {"b[-1]", "b[1]", "b[9223372036854775807]", "b[true]", "b[0.5]", R"(b["0"])"}) {
+		for (auto suffix : {";", "=i++;"}) {
+			Context cx;
+			calc(&cx, std::string("bytes b=bytes(1,42); i64 i=0;\n")+expr+suffix);
+			ASSERT_TRUE(cx.has_error()) << expr << suffix;
+			EXPECT_EQ(cx.diagnostic().find("2:3: "), 0u) << cx.diagnostic();
+			EXPECT_EQ(cx.get_variable("i").to_i64(&cx), 0);
+			EXPECT_EQ(std::get<ByteArray>(cx.get_variable("b").value).at(0), 42);
+		}
+	}
+}
+
+TEST(Calc, BytesWriteErrors)
+{
+	for (auto expr : {"-1", "256", "Infinity", "NaN", R"("1")", R"(slice("1",0,1))", "bytes(1)"}) {
+		Context cx;
+		calc(&cx, std::string("bytes b=bytes(1,42);\nb[0]=")+expr+";");
+		ASSERT_TRUE(cx.has_error()) << expr;
+		EXPECT_EQ(cx.diagnostic().find("2:5: "), 0u) << cx.diagnostic();
+		EXPECT_EQ(std::get<ByteArray>(cx.get_variable("b").value).at(0), 42);
+	}
+	Context cx;
+	calc(&cx, "bytes b=bytes(1,42); i64 i=256; b[0]=i++;");
+	EXPECT_TRUE(cx.has_error());
+	EXPECT_EQ(cx.get_variable("i").to_i64(&cx), 257);
+	EXPECT_EQ(std::get<ByteArray>(cx.get_variable("b").value).at(0), 42);
+}
+
 TEST(Calc, PrefixAndPostfix)
 {
 	struct Case { const char *expr; int result, stored; };
