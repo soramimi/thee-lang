@@ -12,6 +12,7 @@ Variant lib_math_hypot(Context *cx, std::vector<Statement> const &args);
 Variant lib_std_clone(Context *cx, std::vector<Statement> const &args);
 Variant lib_std_fill(Context *cx, std::vector<Statement> const &args);
 
+Variant lib_std_string(Context *cx, std::vector<Statement> const &args);
 Variant lib_std_bytes(Context *cx, std::vector<Statement> const &args);
 
 Variant lib_std_len(Context *cx, std::vector<Statement> const &args);

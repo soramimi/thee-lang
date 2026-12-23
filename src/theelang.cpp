@@ -8,6 +8,7 @@ std::unordered_map<std::string_view, function_t> const builtin_function_map = {
 { fn_sqrt, lib_math_sqrt },
 { fn_hypot, lib_math_hypot },
 { kw_bytes, lib_std_bytes },
+{ kw_string, lib_std_string },
 { fn_clone, lib_std_clone },
 { fn_fill, lib_std_fill },
 { fn_len, lib_std_len },
@@ -721,7 +722,7 @@ static int parse_primary(Context *cx, std::string_view s, Variant *var)
 		if (cx->has_error()) return 0;
 		if (n > 0) {
 			s.remove_prefix(n);
-			if (symbol == kw_bytes) {
+			if (symbol == kw_bytes || symbol == kw_string) {
 				s.remove_prefix(parse_space(cx, s));
 				if (cx->has_error()) return 0;
 			}
@@ -1041,7 +1042,7 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 	auto location = cx->location;
 	std::string_view sym;
 	n = parse_symbol(cx, s, &sym);
-	if (sym == kw_bytes) {
+	if (sym == kw_bytes || sym == kw_string) {
 		auto rest = s.substr(n);
 		rest.remove_prefix(parse_space(cx, rest));
 		if (cx->has_error()) return 0;

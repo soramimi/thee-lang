@@ -699,6 +699,20 @@ TEST(Calc, BytesCloneAndFill)
 	}
 }
 
+TEST(Calc, BytesTextConversion)
+{
+	EXPECT_EQ(calc_string(R"(string(bytes("")))"), "");
+	EXPECT_EQ(calc_string(R"(string(bytes("AあB"[1..4])))"), "あ");
+	EXPECT_EQ(calc_string(R"(string(bytes("A\u0000B")))"), std::string("A\0B",3));
+	EXPECT_EQ(calc_i64("bytes b=bytes(1,255); bytes(string(b))[0];"), 255);
+	EXPECT_EQ(calc_i64(R"(string s="a"; bytes b=bytes(s); string t=string(b); b[0]=0; s[0]+t[0];)"), 194);
+	for (auto code : {"string()", "string(1)", "string(bytes(1),0)", R"(bytes("1",2))"}) {
+		Context cx;
+		calc(&cx, code);
+		EXPECT_TRUE(cx.has_error()) << code;
+	}
+}
+
 TEST(Calc, PrefixAndPostfix)
 {
 	struct Case { const char *expr; int result, stored; };

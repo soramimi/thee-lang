@@ -102,16 +102,48 @@ Variant lib_std_fill(Context *cx, const std::vector<Statement> &args)
 	return {};
 }
 
+Variant lib_std_string(Context *cx, const std::vector<Statement> &args)
+{
+	if (args.size() != 1) {
+		cx->push_error("string() takes exactly one argument");
+		return {};
+	}
+	auto source = eval_argument(cx, args[0]);
+	if (cx->has_error()) return {};
+	if (!source.is_bytes()) {
+		cx->push_error("string() requires bytes");
+		return {};
+	}
+	try {
+		return std::get<ByteArray>(source.value).to_string();
+	} catch (const std::length_error &) {
+		cx->push_error("Invalid string length");
+	} catch (const std::bad_alloc &) {
+		cx->push_error("Cannot allocate string");
+	}
+	return {};
+}
+
 Variant lib_std_bytes(Context *cx, const std::vector<Statement> &args)
 {
 	if (args.size() != 1 && args.size() != 2) {
 		cx->push_error("bytes() takes one or two arguments");
 		return {};
 	}
-	auto length = eval_argument(cx, args.front());
+	auto source = eval_argument(cx, args.front());
 	if (!args.front().instructions.empty()) cx->location = args.front().instructions.front().location;
 	if (cx->has_error()) return {};
-	if (!length.is_i64() || std::get<int64_t>(length.value) < 0) {
+	if (args.size() == 1 && (source.is_string() || source.is_strview())) {
+		try {
+			return ByteArray(*source.to_strview().bytes());
+		} catch (const std::length_error &) {
+			cx->push_error("Invalid bytes length");
+		} catch (const std::bad_alloc &) {
+			cx->push_error("Cannot allocate bytes");
+		}
+		return {};
+	}
+	if (!source.is_i64() || std::get<int64_t>(source.value) < 0) {
 		cx->push_error("bytes() length must be a non-negative i64");
 		return {};
 	}
@@ -124,7 +156,7 @@ Variant lib_std_bytes(Context *cx, const std::vector<Statement> &args)
 		if (!byte) return {};
 		initial = *byte;
 	}
-	return make_bytes(cx, std::get<int64_t>(length.value), initial);
+	return make_bytes(cx, std::get<int64_t>(source.value), initial);
 }
 
 Variant lib_std_len(Context *cx, const std::vector<Statement> &args)

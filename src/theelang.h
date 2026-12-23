@@ -178,6 +178,15 @@ public:
 
 	size_t size() const { return storage_->size(); }
 	uint8_t at(size_t index) const { return storage_->at(index); }
+	explicit ByteArray(std::string_view text) : ByteArray(text.size())
+	{
+		if (!text.empty()) std::memcpy(storage_->data(), text.data(), text.size());
+	}
+	std::string to_string() const
+	{
+		if (storage_->empty()) return {};
+		return std::string(reinterpret_cast<const char *>(storage_->data()), size());
+	}
 	void fill(uint8_t value) { std::fill(storage_->begin(), storage_->end(), value); }
 	ByteArray clone() const
 	{
