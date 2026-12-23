@@ -204,12 +204,13 @@ Variant lib_std_slice(Context *cx, const std::vector<Statement> &args)
 	};
 	auto source = eval_argument(cx, args[0]);
 	if (cx->has_error()) return {};
-	if (!source.is_string() && !source.is_strview()) {
-		argument_error(0, "expected string or strview, got " + type_name(source));
+	auto array = std::get_if<ByteArray>(&source.value);
+	if (!array && !source.is_string() && !source.is_strview()) {
+		argument_error(0, "expected string, strview or bytes, got " + type_name(source));
 		return {};
 	}
 	auto s = source.to_strview();
-	const size_t length = s.bytes()->size();
+	const size_t length = array ? array->size() : s.bytes()->size();
 	size_t indices[2];
 	for (size_t i = 1; i <= 2; ++i) {
 		auto arg = eval_argument(cx, args[i]);
@@ -225,6 +226,7 @@ Variant lib_std_slice(Context *cx, const std::vector<Statement> &args)
 		}
 		indices[i - 1] = std::min<uint64_t>(index, length);
 	}
+	if (array) return array->slice(indices[0], indices[1]);
 	return s.slice(indices[0], indices[1]);
 }
 

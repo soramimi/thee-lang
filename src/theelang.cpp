@@ -1639,42 +1639,37 @@ static Variant eval_subscript(Context *cx, const Variant &source, const Subscrip
 		}
 		return index;
 	};
-	if (auto array = std::get_if<ByteArray>(&owner.value)) {
-		if (sub.kind != Subscript::Kind::Index || !sub.start) {
-			cx->push_error("bytes requires a single index");
-			return {};
-		}
-		auto index = bound(*sub.start, "Index");
-		if (!index) return {};
-		// A negative i64 converted to uint64_t exceeds every valid bytes length.
-		if (!check_byte_index(cx, *array, static_cast<uint64_t>(*index))) return {};
-		return ByteRef{*array, static_cast<size_t>(*index)};
-	}
+	auto array = std::get_if<ByteArray>(&owner.value);
 	auto view = owner.to_strview();
-	if (!view) {
+	if (!array && !view) {
 		cx->push_error("Subscript requires a string, strview or bytes");
 		return {};
 	}
-	auto bytes = *view.bytes();
+	const size_t size = array ? array->size() : view.bytes()->size();
 	size_t start = 0;
 	if (sub.start) {
 		auto first = bound(*sub.start, sub.kind == Subscript::Kind::Index ? "Index" : "Start");
 		if (!first) return {};
 		if (sub.kind == Subscript::Kind::Index) {
-			if (*first < 0 || uint64_t(*first) >= bytes.size()) return int64_t{0};
-			return int64_t(static_cast<unsigned char>(bytes[size_t(*first)]));
+			if (array) {
+				if (!check_byte_index(cx, *array, static_cast<uint64_t>(*first))) return {};
+				return ByteRef{*array, static_cast<size_t>(*first)};
+			}
+			if (*first < 0 || uint64_t(*first) >= size) return int64_t{0};
+			return int64_t(static_cast<unsigned char>((*view.bytes())[size_t(*first)]));
 		}
-		start = std::min<uint64_t>(*first, bytes.size());
+		start = std::min<uint64_t>(*first, size);
 	}
-	size_t stop = bytes.size();
+	size_t stop = size;
 	if (sub.end_or_length) {
 		bool length = sub.kind == Subscript::Kind::Length;
 		auto second = bound(*sub.end_or_length, length ? "Length" : "Stop");
 		if (!second) return {};
 		// Clamp before adding so even INT64_MAX cannot overflow.
 		size_t base = length ? start : 0;
-		stop = base + std::min<uint64_t>(*second, bytes.size() - base);
+		stop = base + std::min<uint64_t>(*second, size - base);
 	}
+	if (array) return array->slice(start, stop);
 	return view.slice(start, stop);
 }
 

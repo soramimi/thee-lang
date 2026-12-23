@@ -171,34 +171,59 @@ public:
 class ByteArray {
 	using Storage = std::vector<uint8_t>;
 	std::shared_ptr<Storage> storage_;
+	size_t offset_ = 0;
+	size_t length_;
+
+	size_t position(size_t index) const
+	{
+		if (index >= length_) throw std::out_of_range("Byte index out of range");
+		return offset_ + index;
+	}
 
 public:
 	explicit ByteArray(size_t size = 0, uint8_t initial = 0)
-		: storage_(std::make_shared<Storage>(size, initial)) {}
+		: storage_(std::make_shared<Storage>(size, initial)), length_(size) {}
 
-	size_t size() const { return storage_->size(); }
-	uint8_t at(size_t index) const { return storage_->at(index); }
 	explicit ByteArray(std::string_view text) : ByteArray(text.size())
 	{
-		if (!text.empty()) std::memcpy(storage_->data(), text.data(), text.size());
+		if (!text.empty()) std::memcpy(data(), text.data(), text.size());
 	}
+
+	size_t size() const { return length_; }
+	const uint8_t *data() const { return length_ ? storage_->data() + offset_ : nullptr; }
+	uint8_t *data() { return length_ ? storage_->data() + offset_ : nullptr; }
+	uint8_t at(size_t index) const { return (*storage_)[position(index)]; }
+	void set(size_t index, uint8_t value) { (*storage_)[position(index)] = value; }
+
+	ByteArray slice(size_t start, size_t stop) const
+	{
+		auto view = *this;
+		stop = std::min(stop, size());
+		start = std::min(start, stop);
+		view.offset_ += start;
+		view.length_ = stop - start;
+		return view;
+	}
+
 	std::string to_string() const
 	{
-		if (storage_->empty()) return {};
-		return std::string(reinterpret_cast<const char *>(storage_->data()), size());
+		if (!size()) return {};
+		return std::string(reinterpret_cast<const char *>(data()), size());
 	}
 	bool operator==(const ByteArray &other) const
 	{
-		return storage_ == other.storage_ || *storage_ == *other.storage_;
+		return size() == other.size() && (!size() || std::memcmp(data(), other.data(), size()) == 0);
 	}
-	void fill(uint8_t value) { std::fill(storage_->begin(), storage_->end(), value); }
+	void fill(uint8_t value)
+	{
+		if (size()) std::fill_n(data(), size(), value);
+	}
 	ByteArray clone() const
 	{
 		ByteArray copy(size());
-		std::copy(storage_->begin(), storage_->end(), copy.storage_->begin());
+		if (size()) std::memcpy(copy.data(), data(), size());
 		return copy;
 	}
-	void set(size_t index, uint8_t value) { storage_->at(index) = value; }
 };
 
 // Keep the allocation alive even if the source variable is rebound.

@@ -573,8 +573,8 @@ TEST(Calc, BytesInvalidConstructionAndTypes)
 					  "bytes(1,-1)", "bytes(1,256)", "bytes(1,Infinity)", "bytes(1,NaN)",
 					  R"(bytes(1,"1"))", "bytes(0,bytes(0))", "bytes bytes;", "i64 bytes;",
 					  "bytes b=1;", "auto a=bytes(2); a=1;", "auto x=1; x=bytes(1);",
-					  "print(bytes(1))", R"(sprintf("%s",bytes(1)))", "slice(bytes(1),0,1)",
-					  "string x=bytes(1);", "bytes b; b[0];", "bytes(1)[..]", "bytes(1)[0,1]"}) {
+					  "print(bytes(1))", R"(sprintf("%s",bytes(1)))",
+					  "string x=bytes(1);", "bytes b; b[0];"}) {
 		Context cx;
 		calc(&cx, code);
 		EXPECT_TRUE(cx.has_error()) << code;
@@ -779,6 +779,21 @@ TEST(Calc, BytesReturnAndCopy)
 	ASSERT_TRUE(result.is_bool()) << cx.diagnostic();
 	EXPECT_TRUE(std::get<bool>(result.value));
 	EXPECT_EQ(cx.get_variable("text").to_stdstring(), std::string("A\0B",3));
+}
+
+TEST(Calc, BytesSlices)
+{
+	EXPECT_EQ(calc_string(R"(bytes a=bytes("abcdef"); bytes b=a[1..5]; fill(b[1,2],88); slice(b,0,1)[0]++; string(a);)"), "acXXef");
+	EXPECT_EQ(calc_string(R"(bytes b=clone(bytes("abcd")[1..]); string(b[..2]);)"), "bc");
+	EXPECT_EQ(calc_string(R"(string(bytes("abcd")[2,9223372036854775807]))"), "cd");
+	EXPECT_EQ(calc_i64("bytes b=bytes(2); len(b[2..1])+len(b[9..])+len(b[0,0])+len(b[..]);"), 2);
+	EXPECT_EQ(calc_i64("bytes b=bytes(4); i64 i=1; len(b[i++..++i])*10+i;"), 23);
+	EXPECT_EQ(calc_i64(R"(bytes a=bytes("abc"); bytes v=a[1..]; a=bytes(0); v[0];)"), 98);
+	for (auto expr : {"b[-1..]", "b[0,-1]", "b[1..2][1]", "slice(b,0,-1)", "b[..1]=b", "b[true..]"}) {
+		Context cx;
+		calc(&cx, std::string("bytes b=bytes(4); ")+expr);
+		EXPECT_TRUE(cx.has_error()) << expr;
+	}
 }
 
 TEST(Calc, PrefixAndPostfix)
@@ -1143,7 +1158,7 @@ TEST(Calc, SliceDiagnostics)
 	EXPECT_EQ(cx.diagnostic(), "2:13: slice() argument 3: expected i64, got string");
 	EXPECT_EQ(cx.get_variable("s").to_stdstring(), "2");
 	for (auto [args, error] : std::vector<std::pair<std::string, std::string>>{
-		{"42,0,2", "2:9: slice() argument 1: expected string or strview, got i64"},
+		{"42,0,2", "2:9: slice() argument 1: expected string, strview or bytes, got i64"},
 		{"\"a\", -1,2", "2:14: slice() argument 2: negative index -1"},
 		{"\"a\", 1 / 0,2", "2:16: Division by zero"},
 		{"\"a\", missing,2", "2:14: Undefined variable: missing"}}) {
