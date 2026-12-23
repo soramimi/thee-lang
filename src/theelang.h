@@ -287,6 +287,10 @@ int parse_symbol(Context *cx, std::string_view s, std::string_view *out);
 int parse_string(Context *cx, char const *begin, char const *end, std::string *out);
 
 
+static constexpr std::string_view op_pre_inc = "pre++";
+static constexpr std::string_view op_pre_dec = "pre--";
+static constexpr std::string_view op_post_inc = "post++";
+static constexpr std::string_view op_post_dec = "post--";
 static constexpr std::string_view op_subscript = "[]";
 static constexpr std::string_view op_conditional = "?";
 static constexpr std::string_view op_not = "!";

@@ -511,6 +511,128 @@ TEST(Calc, SubscriptDiagnostics)
 	}
 }
 
+TEST(Calc, PrefixAndPostfix)
+{
+	struct Case { const char *expr; int result, stored; };
+	for (auto test : {Case{"++i", 11, 11}, Case{"i++", 10, 11},
+					  Case{"--i", 9, 9}, Case{"i--", 10, 9},
+					  Case{"++(i)", 11, 11}, Case{"((i)) --", 10, 9}}) {
+		SCOPED_TRACE(test.expr);
+		for (double fraction : {0.0, 0.5}) {
+			Context cx;
+			std::string code = fraction ? "auto i=10.5;" : "auto i=10;";
+			auto result = calc(&cx, code + "auto x=" + test.expr + "; x;");
+			ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+			auto stored = cx.get_variable("i");
+			EXPECT_TRUE(fraction ? result.is_f64() : result.is_i64());
+			EXPECT_TRUE(fraction ? stored.is_f64() : stored.is_i64());
+			EXPECT_EQ(result.to_f64(&cx), test.result + fraction);
+			EXPECT_EQ(stored.to_f64(&cx), test.stored + fraction);
+		}
+	}
+}
+
+TEST(Calc, UpdateOrder)
+{
+	struct Case { const char *expr; int result, stored; };
+	const Case cases[] = {
+		{"i++ + i++", 3, 3}, {"++i + ++i", 5, 3}, {"i++ + ++i", 4, 3},
+		{"++i + i++", 4, 3}, {"i + i++", 2, 2}, {"i++ + i", 3, 2},
+		{"i = i++", 1, 1}, {"i = ++i", 2, 2}, {"i += i++", 2, 2},
+		{"i+++2", 3, 2}, {"i---2", -1, 0}, {"i /* old */ ++", 1, 2}, {"-i++", -1, 2}, {"-++i", -2, 2},
+		{"i++ * 3 + i", 5, 2}, {"i + (i = 7)", 8, 7}, {"i - -i", 2, 1},
+		{"i-- - --i", 2, -1}, {"i * ++i", 2, 2}, {"i++ + ++i * i", 10, 3},
+	};
+	for (auto test : cases) {
+		SCOPED_TRACE(test.expr);
+		Context cx;
+		auto result = calc(&cx, std::string("i64 i=1; ") + test.expr);
+		ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+		EXPECT_EQ(result.to_i64(&cx), test.result);
+		EXPECT_EQ(cx.get_variable("i").to_i64(&cx), test.stored);
+	}
+}
+
+TEST(Calc, UpdateSideEffects)
+{
+	EXPECT_EQ(calc_i64(R"(
+		func i64 pair(i64 a, i64 b) { return a*10+b; }
+		i64 i=1; pair(i++, ++i);
+	)"), 13);
+	EXPECT_EQ(calc_i64(R"(
+		i64 i=0;
+		false && i++; true || --i;
+		auto x = true ? i++ : --i;
+		auto y = false ? ++i : i--;
+		i*100+x*10+y;
+	)"), 1);
+	EXPECT_EQ(calc_i64(R"(i64 i=1; auto b="abc"[i++]; b+i;)"), 100);
+	EXPECT_EQ(calc_string(R"(i64 i=0; "abcd"[i++..++i])"), "ab");
+	EXPECT_EQ(calc_i64("i64 i=1; func i64 bump() { return ++i; } i + bump();"), 3);
+	EXPECT_EQ(calc_i64("i64 i=1; if (true) { i64 i=2; ++i; } i;"), 1);
+}
+
+TEST(Calc, UpdateInLoops)
+{
+	EXPECT_EQ(calc_i64(R"(
+		i64 i=0, sum=0;
+		for (i=0; i<8; i++) {
+			if (i==1) continue;
+			if (i==4) break;
+			sum+=i;
+		}
+		sum*10+i;
+	)"), 54);
+	EXPECT_EQ(calc_i64("i64 i=3,n=0; while (i-- > 0) ++n; n*10+i;"), 29);
+	EXPECT_EQ(calc_i64("i64 i=3,n=0; do { n++; continue; } while (--i); n*10+i;"), 30);
+}
+
+TEST(Calc, UpdateErrors)
+{
+	for (auto code : {"123++", "++123", "--(2)", "3--(2)", "(i+1)++", "sqrt(4)--",
+					  R"("abc"++)", R"("abc"[0]++)", "++true", "++i=1", "i--=2",
+					  "++++i", "i++++", "++i++", "(++i)++", "--", "++missing",
+					  "bool b=false; b++;", R"(string s="1"; --s;)", R"(strview s="2"; s--;)"}) {
+		Context cx;
+		cx.set_variable("i", int64_t{1});
+		calc(&cx, code);
+		EXPECT_TRUE(cx.has_error()) << code;
+	}
+	Context cx;
+	calc(&cx, "i64 i=1; auto x=i++ / 0; i=9;");
+	EXPECT_EQ(cx.what_error(), "Division by zero");
+	EXPECT_EQ(cx.get_variable("i").to_i64(&cx), 2);
+	EXPECT_FALSE(cx.find_variable("x"));
+}
+
+TEST(Calc, UpdateBoundaries)
+{
+	for (std::string op : {"++", "--"}) {
+		int64_t limit = op == "++" ? INT64_MAX : INT64_MIN;
+		for (bool prefix : {false, true}) {
+			Context cx;
+			cx.set_variable("i", limit);
+			calc(&cx, "\n  " + (prefix ? op + "i" : "i" + op) + "; i=0;");
+			EXPECT_EQ(cx.diagnostic(), prefix ? "2:3: Integer overflow" : "2:4: Integer overflow");
+			EXPECT_EQ(cx.get_variable("i").to_i64(&cx), limit);
+		}
+	}
+	EXPECT_EQ(calc_i64("i64 i=9223372036854775806; ++i;"), INT64_MAX);
+	EXPECT_EQ(calc_i64("i64 i=-9223372036854775807; --i;"), INT64_MIN);
+	for (double value : {NAN, INFINITY, -INFINITY}) {
+		Context cx;
+		cx.set_variable("x", value);
+		auto result = calc(&cx, "x++; --x;");
+		ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+		ASSERT_TRUE(result.is_f64());
+		if (std::isnan(value)) {
+			EXPECT_TRUE(std::isnan(result.to_f64(&cx)));
+		} else {
+			EXPECT_EQ(result.to_f64(&cx), value);
+		}
+	}
+}
+
 TEST(Calc, Double)
 {
 	EXPECT_EQ(calc_f64("42"), 42);
@@ -522,10 +644,10 @@ TEST(Calc, Double)
 	EXPECT_EQ(calc_f64("3-(42)"), -39);
 	EXPECT_EQ(calc_f64("- (42)"), -42);
 	EXPECT_EQ(calc_f64("-(-42)"), 42);
-	EXPECT_EQ(calc_f64("--(2)"), 2);
+	EXPECT_EQ(calc_f64("- -(2)"), 2);
 	EXPECT_EQ(calc_f64("-(2 - 5)"), 3);
 	EXPECT_EQ(calc_f64("-(2 + 3) * 4"), -20);
-	EXPECT_EQ(calc_f64("3--(2)"), 5);
+	EXPECT_EQ(calc_f64("3- -(2)"), 5);
 	EXPECT_EQ(calc_f64("  -(42)"), -42);
 	EXPECT_EQ(calc_f64("2 * -(3 + 4)"), -14);
 	EXPECT_EQ(calc_f64("10 - -(2 + 3)"), 15);

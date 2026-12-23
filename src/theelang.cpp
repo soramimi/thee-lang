@@ -585,6 +585,27 @@ bool accept_next_char(Context *cx, std::string_view *s, char c)
 	return false;
 }
 
+static bool make_update(Context *cx, Variant *operand, Operator op, SourceLocation location)
+{
+	// Parentheses around a variable preserve its identity. Other expressions
+	// (including the result of another update) do not designate a variable.
+	const Variant *target = operand;
+	while (auto st = std::get_if<std::shared_ptr<Statement>>(&target->value)) {
+		auto const &code = (*st)->instructions;
+		if (code.size() != 1 || code.front().op != op_add) break;
+		target = &code.front().operand;
+	}
+	if (!target->is_symbol()) {
+		cx->location = location;
+		cx->push_error("++ and -- require a variable");
+		return false;
+	}
+	auto update = std::make_shared<Statement>();
+	update->instructions.emplace_back(op, *target, location);
+	*operand = std::move(update);
+	return true;
+}
+
 static int parse_primary(Context *cx, std::string_view s, Variant *var)
 {
 	char const *head = s.data();
@@ -600,6 +621,14 @@ static int parse_primary(Context *cx, std::string_view s, Variant *var)
 	if (s.empty()) {
 		cx->push_error("Unexpected end of input");
 		return 0;
+	}
+	if (s.substr(0, 2) == "++" || s.substr(0, 2) == "--") {
+		Operator op(s.front() == '+' ? op_pre_inc : op_pre_dec, 11);
+		s.remove_prefix(2);
+		n = parse_factor(cx, s, var);
+		if (!n || cx->has_error() || !make_update(cx, var, op, location)) return 0;
+		s.remove_prefix(n);
+		return Done();
 	}
 	if (s[0] == '(') {
 		s.remove_prefix(1);
@@ -791,19 +820,30 @@ int parse_factor(Context *cx, std::string_view s, Variant *var)
 	if (cx->has_error() || !n) return 0;
 	auto rest = s.substr(n);
 	std::shared_ptr<Statement> chain;
-	while (accept_next_char(cx, &rest, '[')) {
-		auto bracket = cx->location;
-		auto sub = std::make_shared<Subscript>();
-		if (!parse_subscript(cx, rest, *sub)) return 0;
-		if (!chain) {
-			chain = std::make_shared<Statement>();
-			chain->instructions.emplace_back(Operator(op_add, 9), std::move(*var), location);
+	while (true) {
+		rest.remove_prefix(parse_space(cx, rest));
+		if (cx->has_error()) return 0;
+		auto postfix = cx->location;
+		if (!rest.empty() && rest.front() == '[') {
+			rest.remove_prefix(1);
+			auto sub = std::make_shared<Subscript>();
+			if (!parse_subscript(cx, rest, *sub)) return 0;
+			if (!chain) {
+				chain = std::make_shared<Statement>();
+				chain->instructions.emplace_back(Operator(op_add, 9), std::move(*var), location);
+				*var = chain;
+			}
+			chain->instructions.emplace_back(Operator(op_subscript, 12), Variant{}, postfix);
+			chain->instructions.back().control_flow = std::move(sub);
+		} else if (rest.substr(0, 2) == "++" || rest.substr(0, 2) == "--") {
+			Operator op(rest.front() == '+' ? op_post_inc : op_post_dec, 12);
+			if (!make_update(cx, var, op, postfix)) return 0;
+			rest.remove_prefix(2);
+		} else {
+			break;
 		}
-		chain->instructions.emplace_back(Operator(op_subscript, 12), Variant{}, bracket);
-		chain->instructions.back().control_flow = std::move(sub);
 		n = int(s.size() - rest.size());
 	}
-	if (chain) *var = std::move(chain);
 	return n;
 }
 
@@ -1522,6 +1562,40 @@ static std::optional<bool> compare_values(const Operator &op, T x, T y)
 	return std::nullopt;
 }
 
+static EvalStatus eval_update(Context *cx, const Statement::Instruction &instruction, Variant *result)
+{
+	auto const &name = std::get<Symbol>(instruction.operand.value).name;
+	auto variable = cx->find_variable(name);
+	if (!variable) {
+		cx->push_error("Undefined variable: " + name);
+		return Error;
+	}
+	auto const &op = instruction.op;
+	bool increment = op == op_pre_inc || op == op_post_inc;
+	bool prefix = op == op_pre_inc || op == op_pre_dec;
+	auto &value = variable->value;
+	Variant next;
+	if (value.is_i64()) {
+		auto old = std::get<int64_t>(value.value);
+		int64_t updated;
+		bool ok = increment ? checked_add(old, 1, &updated) : checked_sub(old, 1, &updated);
+		if (!ok) {
+			cx->push_error("Integer overflow");
+			return Error;
+		}
+		next = updated;
+	} else if (value.is_f64()) {
+		auto old = std::get<double>(value.value);
+		next = increment ? old + 1.0 : old - 1.0;
+	} else {
+		cx->push_error("++ and -- require an i64 or f64 variable");
+		return Error;
+	}
+	*result = prefix ? next : value;
+	value = std::move(next);
+	return Normal;
+}
+
 EvalStatus eval_statement(Context *cx, const Statement &st, Variant *left)
 {
 	struct RestoreLocation {
@@ -1595,6 +1669,10 @@ EvalStatus eval_statement(Context *cx, const Statement &st, Variant *left)
 			cx->current_scope()[def->name] = std::make_shared<Variable>(Variable{type, *converted});
 			continue;
 		}
+		if (f.op == op_pre_inc || f.op == op_pre_dec || f.op == op_post_inc || f.op == op_post_dec) {
+			if (eval_update(cx, f, left) == Error) return Error;
+			continue;
+		}
 		if (f.op == op_subscript) {
 			auto const &sub = std::get<std::shared_ptr<Subscript>>(f.control_flow);
 			*left = eval_subscript(cx, *left, *sub);
@@ -1642,6 +1720,10 @@ EvalStatus eval_statement(Context *cx, const Statement &st, Variant *left)
 				}
 				*left = target->value;
 			}
+		} else if (left->is_symbol()) {
+			// Snapshot the left operand before the right operand can change it.
+			*left = rvalue(cx, *left);
+			if (cx->has_error()) return Error;
 		}
 		Variant right = f.operand;
 		if (std::shared_ptr<Statement> const *p = std::get_if<std::shared_ptr<Statement>>(&right.value)) {
@@ -1686,7 +1768,6 @@ EvalStatus eval_statement(Context *cx, const Statement &st, Variant *left)
 			continue;
 		}
 		if (f.op != op_assign && (!left->is_monostate() || f.op == op_sub)) {
-			*left = rvalue(cx, *left);
 			right = rvalue(cx, right);
 			if (cx->has_error()) return Error;
 		}
