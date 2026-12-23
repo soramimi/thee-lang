@@ -594,15 +594,22 @@ bool accept_next_char(Context *cx, std::string_view *s, char c)
 
 static bool make_update(Context *cx, Variant *operand, Operator op, SourceLocation location)
 {
-	// Parentheses around a variable preserve its identity. Other expressions
-	// (including the result of another update) do not designate a variable.
+	// Unwrap parentheses, but preserve the subscript expression until evaluation.
 	const Variant *target = operand;
 	while (auto st = std::get_if<std::shared_ptr<Statement>>(&target->value)) {
 		auto const &code = (*st)->instructions;
 		if (code.size() != 1 || code.front().op != op_add) break;
 		target = &code.front().operand;
 	}
-	if (!target->is_symbol()) {
+	bool index = false;
+	if (auto st = std::get_if<std::shared_ptr<Statement>>(&target->value)) {
+		auto const &code = (*st)->instructions;
+		if (!code.empty() && code.back().op == op_subscript) {
+			auto const &sub = std::get<std::shared_ptr<Subscript>>(code.back().control_flow);
+			index = sub->kind == Subscript::Kind::Index;
+		}
+	}
+	if (!target->is_symbol() && !index) {
 		cx->location = location;
 		cx->push_error("++ and -- require a variable");
 		return false;
@@ -1682,7 +1689,16 @@ static std::optional<bool> compare_values(const Operator &op, T x, T y)
 
 static EvalStatus eval_update(Context *cx, const Statement::Instruction &instruction, Variant *result)
 {
-	auto target = resolve_lvalue(cx, instruction.operand);
+	Variant operand = instruction.operand;
+	if (auto st = std::get_if<std::shared_ptr<Statement>>(&instruction.operand.value)) {
+		operand = {};
+		if (eval_statement(cx, **st, &operand) == Error) return Error;
+		if (!operand.is_byte_ref()) {
+			cx->push_error("++ and -- require a writable byte element");
+			return Error;
+		}
+	}
+	auto target = resolve_lvalue(cx, operand);
 	if (!target) return Error;
 	auto const &op = instruction.op;
 	bool increment = op == op_pre_inc || op == op_post_inc;

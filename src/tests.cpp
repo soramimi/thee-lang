@@ -649,6 +649,23 @@ TEST(Calc, BytesCompoundAssignment)
 	}
 }
 
+TEST(Calc, BytesUpdates)
+{
+	EXPECT_EQ(calc_i64("bytes b=bytes(1,7); ++b[0];"), 8);
+	EXPECT_EQ(calc_i64("bytes b=bytes(1,7); --(b[0]);"), 6);
+	EXPECT_EQ(calc_i64("bytes b=bytes(1,7); i64 i=0; auto x=b[i++]++; i*100+x*10+b[0];"), 178);
+	EXPECT_EQ(calc_i64("bytes b=bytes(1,7); b[0]-- * 10 + b[0];"), 76);
+	for (auto expr : {"++b[1]", "b[1]++", "--b[0]", "b[0]--", "++b[0]++", "b[..]++"}) {
+		Context cx;
+		calc(&cx, "bytes b=bytes(2); b[1]=255;");
+		calc(&cx, expr);
+		ASSERT_TRUE(cx.has_error()) << expr;
+		auto b = std::get<ByteArray>(cx.get_variable("b").value);
+		EXPECT_EQ(b.at(0), 0);
+		EXPECT_EQ(b.at(1), 255);
+	}
+}
+
 TEST(Calc, PrefixAndPostfix)
 {
 	struct Case { const char *expr; int result, stored; };
