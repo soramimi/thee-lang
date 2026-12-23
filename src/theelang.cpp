@@ -1825,7 +1825,8 @@ EvalStatus eval_statement(Context *cx, const Statement &st, Variant *left)
 			if (!compound.empty()) {
 				auto value = target->read(cx);
 				if (cx->has_error()) return Error;
-				if (value.is_monostate()) {
+				// ByteRef reads always produce an i64. Only variables may be uninitialized.
+				if (left->is_symbol() && value.is_monostate()) {
 					cx->push_error("Uninitialized variable: " + std::get<Symbol>(left->value).name);
 					return Error;
 				}
