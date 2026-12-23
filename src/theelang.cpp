@@ -1430,7 +1430,7 @@ Variant rvalue(Context *cx, const Variant &v)
 		return rvalue(cx, ret);
 	}
 	Variant result;
-	if (v.is_symbol()) {
+	if (v.is_symbol() || v.is_byte_ref()) {
 		auto target = resolve_lvalue(cx, v);
 		if (!target) return {};
 		result = target->read(cx);
@@ -1605,13 +1605,8 @@ EvalStatus eval_loop(Context *cx, const Block &condition, const Block &body, boo
 static Variant eval_subscript(Context *cx, const Variant &source, const Subscript &sub)
 {
 	// Pin the original storage before an index expression can reassign the source.
-	auto view = rvalue(cx, source).to_strview();
+	auto owner = rvalue(cx, source);
 	if (cx->has_error()) return {};
-	if (!view) {
-		cx->push_error("Subscript requires a string or strview");
-		return {};
-	}
-	auto bytes = *view.bytes();
 	auto bound = [&](const Statement &expr, const char *name) -> std::optional<int64_t> {
 		auto value = eval_argument(cx, expr);
 		if (cx->has_error()) return std::nullopt;
@@ -1627,6 +1622,25 @@ static Variant eval_subscript(Context *cx, const Variant &source, const Subscrip
 		}
 		return index;
 	};
+	if (auto array = std::get_if<ByteArray>(&owner.value)) {
+		if (sub.kind != Subscript::Kind::Index || !sub.start) {
+			cx->push_error("bytes requires a single index");
+			return {};
+		}
+		auto index = bound(*sub.start, "Index");
+		if (!index) return {};
+		if (*index < 0 || uint64_t(*index) >= array->size()) {
+			cx->push_error("Byte index out of range");
+			return {};
+		}
+		return ByteRef{*array, static_cast<size_t>(*index)};
+	}
+	auto view = owner.to_strview();
+	if (!view) {
+		cx->push_error("Subscript requires a string, strview or bytes");
+		return {};
+	}
+	auto bytes = *view.bytes();
 	size_t start = 0;
 	if (sub.start) {
 		auto first = bound(*sub.start, sub.kind == Subscript::Kind::Index ? "Index" : "Start");
@@ -1812,7 +1826,7 @@ EvalStatus eval_statement(Context *cx, const Statement &st, Variant *left)
 				}
 				*left = std::move(value);
 			}
-		} else if (left->is_symbol()) {
+		} else if (left->is_symbol() || left->is_byte_ref()) {
 			// Snapshot the left operand before the right operand can change it.
 			*left = rvalue(cx, *left);
 			if (cx->has_error()) return Error;
@@ -1901,7 +1915,7 @@ EvalStatus eval_statement(Context *cx, const Statement &st, Variant *left)
 		if (op == op_assign) {
 			*left = rvalue(cx, right);
 			if (cx->has_error()) return Error;
-		} else if (left->is_monostate() && op == op_add && (right.is_bytes() || right.is_bool() || right.is_string() || right.is_strview())) {
+		} else if (left->is_monostate() && op == op_add && (right.is_byte_ref() || right.is_bytes() || right.is_bool() || right.is_string() || right.is_strview())) {
 			*left = std::move(right);
 		} else if (left->is_bool() && right.is_bool() && (op == op_eq || op == op_ne)) {
 			bool equal = std::get<bool>(left->value) == std::get<bool>(right.value);
