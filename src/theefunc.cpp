@@ -58,19 +58,46 @@ std::string sprint_(Context *cx, const std::vector<Statement> &args, bool ln)
 	return line;
 }
 
+Variant lib_std_bytes(Context *cx, const std::vector<Statement> &args)
+{
+	if (args.size() != 1 && args.size() != 2) {
+		cx->push_error("bytes() takes one or two arguments");
+		return {};
+	}
+	auto length = eval_argument(cx, args.front());
+	if (cx->has_error()) return {};
+	if (!length.is_i64() || std::get<int64_t>(length.value) < 0) {
+		cx->push_error("bytes() length must be a non-negative i64");
+		return {};
+	}
+	uint8_t initial = 0;
+	if (args.size() == 2) {
+		auto value = eval_argument(cx, args[1]);
+		if (cx->has_error()) return {};
+		auto byte = convert_byte(cx, value);
+		if (!byte) return {};
+		initial = *byte;
+	}
+	return make_bytes(cx, std::get<int64_t>(length.value), initial);
+}
+
 Variant lib_std_len(Context *cx, const std::vector<Statement> &args)
 {
 	if (args.size() != 1) {
 		cx->push_error("len() takes exactly one argument");
 		return {};
 	}
-	auto view = require_strview_argument(cx, args.front());
+	auto arg = eval_argument(cx, args.front());
 	if (cx->has_error()) return {};
-	if (!view) {
-		cx->push_error("len() requires a string or strview");
+	size_t size;
+	if (arg.is_bytes()) {
+		size = std::get<ByteArray>(arg.value).size();
+	} else if (auto view = arg.to_strview()) {
+		size = view.bytes()->size();
+	} else {
+		cx->push_error("len() requires a string, strview or bytes");
 		return {};
 	}
-	auto size = view->bytes()->size();
 	if (size > std::numeric_limits<int64_t>::max()) {
 		cx->push_error("String length exceeds i64 range");
 		return {};

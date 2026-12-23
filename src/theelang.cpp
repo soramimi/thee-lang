@@ -7,6 +7,7 @@ namespace theelang {
 std::unordered_map<std::string_view, function_t> const builtin_function_map = {
 { fn_sqrt, lib_math_sqrt },
 { fn_hypot, lib_math_hypot },
+{ kw_bytes, lib_std_bytes },
 { fn_len, lib_std_len },
 { fn_slice, lib_std_slice },
 { fn_print, lib_std_print },
@@ -711,6 +712,10 @@ static int parse_primary(Context *cx, std::string_view s, Variant *var)
 		if (cx->has_error()) return 0;
 		if (n > 0) {
 			s.remove_prefix(n);
+			if (symbol == kw_bytes) {
+				s.remove_prefix(parse_space(cx, s));
+				if (cx->has_error()) return 0;
+			}
 			if (symbol == kw_true || symbol == kw_false) {
 				*var = (symbol == kw_true);
 				return Done();
@@ -1027,6 +1032,12 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 	auto location = cx->location;
 	std::string_view sym;
 	n = parse_symbol(cx, s, &sym);
+	if (sym == kw_bytes) {
+		auto rest = s.substr(n);
+		rest.remove_prefix(parse_space(cx, rest));
+		if (cx->has_error()) return 0;
+		if (!rest.empty() && rest.front() == '(') n = 0; // Constructor expression
+	}
 	if (n > 0 && sym == kw_return) {
 		if (!cx->parsing_function) {
 			cx->push_error("Return outside function");
@@ -1405,6 +1416,38 @@ bool boolean_cast(Context *cx, const Variant &v)
 	return false;
 }
 
+std::optional<uint8_t> convert_byte(Context *cx, const Variant &value)
+{
+	if (!value.is_i64() && !value.is_bool() && !value.is_f64()) {
+		cx->push_error("Byte value must be numeric or bool");
+		return std::nullopt;
+	}
+	auto n = value.to_i64(cx);
+	if (cx->has_error()) return std::nullopt;
+	if (n < 0 || n > 255) {
+		cx->push_error("Byte value out of range (0..255)");
+		return std::nullopt;
+	}
+	return static_cast<uint8_t>(n);
+}
+
+Variant make_bytes(Context *cx, int64_t length, uint8_t initial, ByteArray (*allocate)(size_t, uint8_t))
+{
+	if (length < 0 || uint64_t(length) > std::vector<uint8_t>().max_size()) {
+		cx->push_error("Invalid bytes length");
+		return {};
+	}
+	auto size = static_cast<size_t>(length);
+	try {
+		return allocate ? allocate(size, initial) : ByteArray(size, initial);
+	} catch (const std::length_error &) {
+		cx->push_error("Invalid bytes length");
+	} catch (const std::bad_alloc &) {
+		cx->push_error("Cannot allocate bytes");
+	}
+	return {};
+}
+
 std::optional<Variant> convert_value(Context *cx, VariableType type, const Variant &value)
 {
 	if (!value.validate_text(cx)) return std::nullopt;
@@ -1669,7 +1712,7 @@ EvalStatus eval_statement(Context *cx, const Statement &st, Variant *left)
 				return Error;
 			}
 			Variant v = def->type == VariableType::Bytes && def->value->is_monostate()
-				? Variant(ByteArray{}) : rvalue(cx, *def->value);
+				? make_bytes(cx, 0, 0) : rvalue(cx, *def->value);
 			if (cx->has_error()) return Error;
 			// Infer per execution. A shared declaration can initialize different calls.
 			auto type = def->type;

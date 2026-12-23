@@ -15,6 +15,7 @@
 #include <charconv>
 #include <system_error>
 #include <limits>
+#include <stdexcept>
 #include <variant>
 #include <memory>
 #include <fmt.h>
@@ -546,6 +547,9 @@ Variant rvalue(Context *cx, Variant const &v);
 
 bool boolean_cast(Context *cx, Variant const &v);
 
+std::optional<uint8_t> convert_byte(Context *cx, Variant const &value);
+Variant make_bytes(Context *cx, int64_t length, uint8_t initial,
+                   ByteArray (*allocate)(size_t, uint8_t) = nullptr);
 std::optional<Variant> convert_value(Context *cx, VariableType type, Variant const &value);
 
 // static EvalStatus eval_body(Context *cx, Block const &body, Variant *result);
