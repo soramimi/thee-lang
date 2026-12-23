@@ -827,6 +827,25 @@ TEST(Calc, BytesResizeAndAppend)
 	}
 }
 
+TEST(Calc, BytesHex)
+{
+	EXPECT_EQ(calc_string(R"(hex(unhex("x00aBFfy"[1..7])))"), "00abff");
+	EXPECT_EQ(calc_string(R"(hex(bytes("ABC")[1..]))"), "4243");
+	EXPECT_EQ(calc_i64(R"(len(unhex(hex(bytes(0)))))"), 0);
+	EXPECT_EQ(calc_i64(R"(
+		bytes b=bytes(256);
+		i64 i;
+		for (i=0; i<256; i++) { b[i]=i; }
+		unhex(hex(b))==b ? 1 : 0;
+	)"), 1);
+	for (auto expr : {R"(unhex("1"))", R"(unhex("0x"))", R"(unhex(" 1"))", R"(unhex("0\u0000"))",
+					  "unhex(bytes(2))", "unhex()", "hex(1)", "hex(bytes(1),1)"}) {
+		Context cx;
+		calc(&cx, expr);
+		EXPECT_TRUE(cx.has_error()) << expr;
+	}
+}
+
 TEST(Calc, PrefixAndPostfix)
 {
 	struct Case { const char *expr; int result, stored; };

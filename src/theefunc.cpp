@@ -244,6 +244,72 @@ Variant lib_std_append(Context *cx, const std::vector<Statement> &args)
 	return resized_bytes(cx, args, true);
 }
 
+Variant lib_std_hex(Context *cx, const std::vector<Statement> &args)
+{
+	if (args.size() != 1) {
+		cx->push_error("hex() takes exactly one argument");
+		return {};
+	}
+	auto value = eval_argument(cx, args[0]);
+	if (cx->has_error()) return {};
+	if (!value.is_bytes()) {
+		cx->push_error("hex() requires bytes");
+		return {};
+	}
+	auto const &bytes = std::get<ByteArray>(value.value);
+	static constexpr char digits[] = "0123456789abcdef";
+	std::string text;
+	if (bytes.size() > text.max_size() / 2) {
+		cx->push_error("Hex string too long");
+		return {};
+	}
+	try {
+		text.resize(bytes.size() * 2);
+		for (size_t i = 0; i < bytes.size(); ++i) {
+			auto byte = bytes.at(i);
+			text[2*i] = digits[byte >> 4];
+			text[2*i+1] = digits[byte & 15];
+		}
+		return std::move(text);
+	} catch (const std::bad_alloc &) {
+		cx->push_error("Cannot allocate hex string");
+		return {};
+	}
+}
+
+Variant lib_std_unhex(Context *cx, const std::vector<Statement> &args)
+{
+	if (args.size() != 1) {
+		cx->push_error("unhex() takes exactly one argument");
+		return {};
+	}
+	auto view = require_strview_argument(cx, args.front());
+	if (cx->has_error()) return {};
+	if (!view) {
+		cx->push_error("unhex() requires a string or strview");
+		return {};
+	}
+	auto text = *view->bytes();
+	if (text.size() % 2) {
+		cx->push_error("unhex() requires an even number of digits");
+		return {};
+	}
+	auto result = make_bytes(cx, static_cast<int64_t>(text.size()/2), 0);
+	if (cx->has_error()) return {};
+	auto &out = std::get<ByteArray>(result.value);
+	for (size_t i = 0; i < out.size(); ++i) {
+		auto first = text.data() + 2*i;
+		uint8_t byte;
+		auto parsed = std::from_chars(first, first + 2, byte, 16);
+		if (parsed.ec != std::errc{} || parsed.ptr != first + 2) {
+			cx->push_error("Invalid hex digit at offset " + std::to_string(parsed.ptr - text.data()));
+			return {};
+		}
+		out.set(i, byte);
+	}
+	return result;
+}
+
 Variant lib_std_len(Context *cx, const std::vector<Statement> &args)
 {
 	if (args.size() != 1) {
