@@ -1,3 +1,6 @@
 /qmake/build/
 *.user
 /build/
+/_out/
+.qmake.stash
+*.o

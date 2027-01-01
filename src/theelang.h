@@ -256,6 +256,10 @@ public:
 	{
 		return std::holds_alternative<std::monostate>(value);
 	}
+	bool is_void() const
+	{
+		return std::holds_alternative<std::monostate>(value);
+	}
 	bool is_bool() const
 	{
 		return std::holds_alternative<bool>(value);
