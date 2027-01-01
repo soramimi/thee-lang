@@ -4,7 +4,7 @@ THEE := _out/bin/thee
 main: dirs thee sum100
 
 dirs:
-	mkdir -p _out/bin/
+	-mkdir -p _out/bin/
 
 thee:
 	cd qmake && qmake6 thee-lang.pro

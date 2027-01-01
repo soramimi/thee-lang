@@ -3,6 +3,7 @@
 #include <string_view>
 #include "Global.h"
 #include "theelang.h"
+#include <memory>
 
 Global *global;
 
@@ -15,7 +16,7 @@ int execmain()
 		fprintf(stderr, "No script path specified\n");
 		return 1;
 	}
-	FILE *file = fopen(global->options.script_path.c_str(), "r");
+	FILE *file = fopen(global->options.script_path.c_str(), "rb");
 	if (!file) {
 		fprintf(stderr, "Failed to open script file: %s\n", global->options.script_path.c_str());
 		return 1;
@@ -42,10 +43,8 @@ int execmain()
 
 int main(int argc, char **argv)
 {
-	Global g;
-	global = &g;
-	
-	
+	std::unique_ptr<Global> g = std::make_unique<Global>();
+	global = g.get();
 	
 	int argi = 1;
 	while (argi < argc) {
