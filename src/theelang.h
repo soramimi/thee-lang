@@ -310,6 +310,7 @@ public:
 	Scope &current_scope();
 	std::shared_ptr<Variable> find_variable(std::string const &name) const;
 	std::optional<Error_> error;
+	int exit_code = 0; // Explicit script exit status, or zero on fallthrough.
 	SourceLocation location;
 	std::vector<CallSite> calls;
 	size_t source_size = 0;
@@ -437,6 +438,7 @@ static constexpr std::string_view fn_read_bytes = "read_bytes";
 static constexpr std::string_view fn_write_bytes = "write_bytes";
 static constexpr std::string_view fn_len = "len";
 static constexpr std::string_view fn_slice = "slice";
+static constexpr std::string_view fn_exit = "exit";
 static constexpr std::string_view fn_print = "print";
 static constexpr std::string_view fn_println = "println";
 static constexpr std::string_view fn_eprint = "eprint";

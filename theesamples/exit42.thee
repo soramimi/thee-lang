@@ -1,0 +1,4 @@
+println("Hello");
+exit(42);
+println("ここは実行されません");
+

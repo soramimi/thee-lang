@@ -2,7 +2,11 @@
 
 ## プロジェクト
 
-thee-lang（Programming Language THEE; Thee Helps Extend Everything）は開発初期のプログラミング言語です。現在の実行ファイルは GoogleTest を実行します。解析・評価処理と `TEST(Calc, ...)` は `src/main.cpp` にあります。整数の桁あふれ判定は `src/checked_operator.h`、文字列の書式化は `src/fmt.h`、ビルド設定は `qmake/somelang.pro` を参照してください。
+thee-lang（Programming Language THEE; Thee Helps Extend Everything）は開発初期のプログラミング言語です。C++17 で実装しています。`src/main.cpp` は通常時にソースファイルを実行し、`--test` 指定時に GoogleTest を起動します。
+
+- 型と実行コンテキストは `src/theelang.h`、解析・評価処理は `src/theelang.cpp`、組み込み関数は `src/theefunc.cpp` にあります。
+- `TEST(Calc, ...)` は `src/tests.cpp` にあります。
+- 整数の桁あふれ判定は `src/checked_operator.h`、文字列の書式化は `src/strformat.h`（`fmt` の別名定義は `src/fmt.h`）、ビルド設定は `qmake/thee-lang.pro` を参照してください。
 
 ## 変更時の確認
 
@@ -14,8 +18,8 @@ thee-lang（Programming Language THEE; Thee Helps Extend Everything）は開発�
 
 ```sh
 mkdir -p build
-g++ -std=c++17 -Isrc src/main.cpp -lgtest -pthread -o build/thee-lang-tests
-./build/thee-lang-tests
+g++ -std=c++17 -Isrc src/*.cpp -lgtest -pthread -o build/thee
+./build/thee --test
 ```
 
 ## コンパイラ互換性

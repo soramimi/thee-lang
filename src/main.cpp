@@ -32,17 +32,12 @@ int execmain()
 	}
 
 	theelang::Context cx;
-	theelang::Variant result = theelang::calc(&cx, source);
+	theelang::calc(&cx, source);
 	if (cx.has_error()) {
 		fprintf(stderr, "Error: %s\n", cx.what_error().c_str());
 		return 1;
 	}
-	int64_t ret = result.to_i64(&cx);
-	if (cx.has_error()) {
-		fprintf(stderr, "Error: %s\n", cx.what_error().c_str());
-		return 1;
-	}
-	return int(ret);
+	return cx.exit_code;
 }
 
 int main(int argc, char **argv)

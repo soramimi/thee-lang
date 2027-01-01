@@ -20,6 +20,7 @@ std::unordered_map<std::string_view, function_t> const builtin_function_map = {
 { fn_write_bytes, lib_std_write_bytes },
 { fn_len, lib_std_len },
 { fn_slice, lib_std_slice },
+{ fn_exit, lib_std_exit },
 { fn_print, lib_std_print },
 { fn_println, lib_std_println },
 { fn_eprint, lib_std_eprint },
@@ -1056,28 +1057,42 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 		if (!rest.empty() && rest.front() == '(') n = 0; // Constructor expression
 	}
 	if (n > 0 && sym == kw_return) {
-		if (!cx->parsing_function) {
-			cx->push_error("Return outside function");
+		s.remove_prefix(n);
+		auto function = cx->parsing_function;
+		const bool has_value = !accept_next_char(cx, &s, ';');
+		if (function && function->return_type && !has_value) {
+			cx->push_error("Expected return value in " + function->symbol);
 			return 0;
 		}
-		s.remove_prefix(n);
-		Variant value;
-		if (cx->parsing_function->return_type) {
-			if (accept_next_char(cx, &s, ';')) {
-				cx->push_error("Expected return value in " + cx->parsing_function->symbol);
-				return 0;
-			}
-			auto expression = std::make_shared<Statement>();
-			n = parse_formula(cx, s, 0, expression.get());
+		if (function && !function->return_type && has_value) {
+			cx->push_error("Expected ';' after return in void function");
+			return 0;
+		}
+		Statement expression;
+		if (has_value) {
+			n = parse_formula(cx, s, 0, &expression);
 			if (cx->has_error()) return 0;
 			s.remove_prefix(n);
-			value = expression;
+			if (!accept_next_char(cx, &s, ';')) {
+				cx->push_error("Expected ';' after return value");
+				return 0;
+			}
 		}
-		if (!accept_next_char(cx, &s, ';')) {
-			cx->push_error(cx->parsing_function->return_type ?
-							   "Expected ';' after return value" : "Expected ';' after return in void function");
-			return 0;
+		if (!function) {
+			// Lower script-level return to exit so both share argument checks and unwinding.
+			if (!has_value) {
+				expression.instructions.emplace_back(Operator(op_add, 9), int64_t{0}, location);
+			}
+			auto call = std::make_shared<CallFunction>();
+			call->symbol = fn_exit;
+			call->location = location;
+			call->standalone = true;
+			call->args.push_back(std::move(expression));
+			st->instructions.emplace_back(Operator(op_add, 9), call, location);
+			return s.data() - head;
 		}
+		Variant value;
+		if (has_value) value = std::make_shared<Statement>(std::move(expression));
 		st->instructions.emplace_back(Operator(kw_return, 0), value, location);
 		if (cx->parsing_function->return_type) {
 			st->instructions.back().control_flow = *cx->parsing_function->return_type;
@@ -2145,6 +2160,7 @@ std::optional<Function> parse_function_definition(Context *cx, std::string_view 
 
 Variant calc(Context *cx, std::string_view s)
 {
+	cx->exit_code = 0;
 	cx->begin_source(s);
 	int n;
 	Block block;
@@ -2186,8 +2202,18 @@ Variant calc(Context *cx, std::string_view s)
 	}
 	// Publish definitions only after the whole input parses, before any forward call.
 	cx->functions.merge(definitions);
-	auto [stat, val] = eval_block(cx, block);
-	return stat == Error ? Variant{} : rvalue(cx, val);
+	const auto scope_depth = cx->local_scopes.size();
+	const int breakable = cx->breakable;
+	try {
+		auto [stat, val] = eval_block(cx, block);
+		return stat == Error ? Variant{} : rvalue(cx, val);
+	} catch (const ExitRequest &request) {
+		// FunctionFrame restores callers, but exit bypasses block and loop cleanup.
+		cx->local_scopes.resize(scope_depth);
+		cx->breakable = breakable;
+		cx->exit_code = static_cast<int>(request.code);
+		return request.code;
+	}
 }
 
 double calc_f64(std::string_view s)

@@ -5,6 +5,13 @@
 
 namespace theelang {
 
+// Unwind nested evaluation to calc() without terminating the host process.
+struct ExitRequest {
+	int64_t code;
+};
+
+Variant lib_std_exit(Context *cx, std::vector<Statement> const &args);
+
 Variant lib_math_sqrt(Context *cx, std::vector<Statement> const &args);
 
 Variant lib_math_hypot(Context *cx, std::vector<Statement> const &args);

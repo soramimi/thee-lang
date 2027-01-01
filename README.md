@@ -1,13 +1,13 @@
 # thee-lang
 
-thee-lang は自作プログラミング言語の開発プロジェクトです。正式名称は Programming Language THEE、THEE は「Thee Helps Extend Everything」を表します。現在は式評価器を中心に開発中です。現時点の実行ファイルは GoogleTest を起動するもので、言語の対話環境やソースファイル実行機能はまだありません。
+thee-lang は自作プログラミング言語の開発プロジェクトです。正式名称は Programming Language THEE、THEE は「Thee Helps Extend Everything」を表します。C++17 で実装したインタプリタで、ソースファイルを実行できます。対話環境（REPL）は未実装です。
 
 ## 現在の機能
 
 - 64 ビット符号付き整数、浮動小数点数、文字列の式を評価します。整数には十進表記と `0x` で始まる十六進表記を使えます。
 - `+`、`-`、`*`、`/`、比較演算子 `==`、`!=`、`<`、`>`、`<=`、`>=`、括弧、単項の負号を扱います。空白と `//`・`/* ... */` コメントも使えます。
 - 変数への代入、複数の文、`if`・`else`、`for`・`while`・`do ... while`、ループ内の `break` と `continue` を扱います。文を `{ ... }` でまとめられます。
-- `sqrt`、`hypot`、`len`、`slice`、`bytes`、`string`、`clone`、`fill`、`copy`、`resize`、`append`、`hex`、`unhex`、`read_bytes`、`write_bytes`、`print`、`println`、`eprint`、`eprintln`、`printf`、`eprintf`、`sprintf` を呼び出せます。
+- `sqrt`、`hypot`、`len`、`slice`、`bytes`、`string`、`clone`、`fill`、`copy`、`resize`、`append`、`hex`、`unhex`、`read_bytes`、`write_bytes`、`print`、`println`、`eprint`、`eprintln`、`printf`、`eprintf`、`sprintf`、`exit` を呼び出せます。
 - 文字列同士の `+` は連結、`/` はパス結合です。
 - 整数同士の除算はゼロ方向に切り捨てます。整数演算の桁あふれやゼロ除算はエラーとして扱います。
 
@@ -22,7 +22,7 @@ while (i < 3) {
 }
 ```
 
-解析と評価は [src/theelang.cpp](src/theelang.cpp) にあり、`calc(Context *, std::string_view)` でエラーを `Context` に記録します。テストは [src/tests.cpp](src/tests.cpp) の `TEST(Calc, ...)` にあります。補助コードは [src/checked_operator.h](src/checked_operator.h)、[src/fmt.h](src/fmt.h)、[src/toi.h](src/toi.h)、[src/joinpath.h](src/joinpath.h) などです。
+CLI は [src/main.cpp](src/main.cpp)、組み込み関数は [src/theefunc.cpp](src/theefunc.cpp)、解析と評価は [src/theelang.cpp](src/theelang.cpp) にあり、`calc(Context *, std::string_view)` でエラーを `Context` に記録します。テストは [src/tests.cpp](src/tests.cpp) の `TEST(Calc, ...)` にあります。補助コードは [src/checked_operator.h](src/checked_operator.h)、[src/strformat.h](src/strformat.h)、[src/fmt.h](src/fmt.h)、[src/toi.h](src/toi.h)、[src/joinpath.h](src/joinpath.h) などです。
 
 ## 変数宣言
 
@@ -216,6 +216,21 @@ strview w = slice(v, 1, 3);
 
 `strview v;` は空のビューです。`strview` への代入には `string` と `strview` が使えます。条件式では空なら偽、それ以外は真です。`i64` と `f64` への変換はビュー内のバイトだけに文字列と同じ変換規則を適用します。比較、連結、パス結合は `string` と混在できます。連結とパス結合の結果は `string` です。
 
+## プログラムの終了
+
+`exit(code)` は引数を 1 つ受け取り、指定した終了コードでスクリプト全体の実行を終了します。関数やループの中で呼び出しても、呼び出し元の続きは実行しません。
+
+```text
+println("完了");
+exit(0);
+```
+
+関数外では `return n;` は `exit(n);` と、`return;` は `exit(0);` と同じ動作です。関数外の条件分岐やループの中でも使えます。関数内の `return` はその関数だけを終了します。
+
+終了コードには 0〜255 の整数を指定します。`bool` は `true` が 1、`false` が 0 です。`f64` は有限で小数部分がない値、`string` と `strview` は `i64` に変換できる文字列を受け付けます。例えば `42.0` と `"42"` はどちらも 42 になります。`-1`、`256`、`1.5`、`"abc"`、`bytes(4)` は実行時エラーです。
+
+スクリプトの末尾まで実行すると、最後の式の値にかかわらず終了コードは 0 になります。C++ の `calc` は末尾まで実行した場合は評価結果を、明示的に終了した場合は終了コードを返します。ホストは `Context::has_error()` でエラーがないことを確認してから `Context::exit_code` を参照できます。
+
 ## ユーザー関数
 
 トップレベルに関数を定義できます。次の例は `answer 7` と改行を出力します。
@@ -239,17 +254,41 @@ show(twice(3) + 1, "answer");
 - 前方呼び出しと再帰が可能です。既定の呼び出し深度は64段です。同じ `Context` で定義を再利用できます。関数の再定義、組み込み関数名の使用、関数内での関数定義はエラーになります。
 - `Context::diagnostic()` は原因、1始まりの行・列（列は UTF-8 のバイト単位）、呼び出し履歴を返します。位置は定義や呼び出しを含む各入力を基準にします。
 
-## ビルドとテスト
+## ビルド・実行・テスト
 
 以下は C++17 対応の GCC と GoogleTest のヘッダー・ライブラリを使うビルド手順です。リポジトリのルートから実行します。
 
 ```sh
 mkdir -p build
-g++ -std=c++17 -Isrc src/*.cpp -lgtest -pthread -o build/thee-lang-tests
-./build/thee-lang-tests
+g++ -std=c++17 -Isrc src/*.cpp -lgtest -pthread -o build/thee
+./build/thee --test
 ```
 
-Clang を使う場合は `g++` を `clang++` に置き換えます。[qmake/somelang.pro](qmake/somelang.pro) からもビルドできます。Qt 本体は使用しません。エラー入力を確かめるテストでは、正常にテストが通っても `error:` が標準エラー出力に表示されます。
+Clang を使う場合は `g++` を `clang++` に置き換えます。`--test` で GoogleTest を起動します。エラー入力のテストでは `error:` が表示されることがあるため、テスト結果で成否を判断してください。
+
+ソースファイルを実行するには、引数にファイルのパスを 1 つ指定します。
+
+```sh
+./build/thee theesamples/sum100.thee
+echo $?
+```
+
+CLI はファイルの読み込み、構文解析、実行に失敗すると、標準エラー出力にエラーを表示して終了コード 1 を返します。
+
+[sum100.thee](theesamples/sum100.thee) は `5050` と改行を出力します。上の `echo $?` でスクリプトの終了コードを確認できます。例えば末尾に `return 123;` がある場合は `123`、`printf` の後にそのまま末尾に達した場合は `0` です。
+
+### qmake を使う場合
+
+`qmake6` と GNU Make があれば、[qmake/thee-lang.pro](qmake/thee-lang.pro) を使ってビルドできます。Qt ライブラリは使用しません。
+
+```sh
+make dirs thee
+./_out/bin/thee --test
+```
+
+引数なしの `make` はビルド後に `sum100` ターゲットも実行します。サンプルが 0 以外の終了コードを返すと、Make はそのターゲットの失敗を報告します。
+
+### 整数演算の互換性
 
 整数の加算・減算・乗算の桁あふれ検出は `checked_add`・`checked_sub`・`checked_mul` にまとめています。GCC・Clang では `__builtin_*_overflow` を使用します。これは C++17 標準ではなくコンパイラ拡張です。MSVC では演算前の範囲判定を使用します。コンパイラごとの経路を変更する場合は、それぞれの環境で境界値のテストを実行してください。
 

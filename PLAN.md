@@ -62,12 +62,12 @@ b = c;                  // a[0] は 66 のまま
 
 ### データ構造と型判定
 
-`src/theelang.h` に以下の型を追加する。言語上で宣言できる新しい型は `bytes` のみとする。
+`ByteArray` と `ByteRef` は `src/theelang.h`、`LValue` は `src/theelang.cpp` に定義している。言語上で宣言できる型はこのうち `ByteArray` に対応する `bytes` のみ。
 
 | C++ 型 | 保持する情報と役割 |
 |---|---|
-| `ByteArray` | `std::shared_ptr<std::vector<uint8_t>>` を内部に保持する。空配列でも有効なストレージを持つ。 |
-| `ByteRef` | 同じストレージへの強参照と `size_t` のオフセットを持つ。要素の生ポインタは保持しない。 |
+| `ByteArray` | `std::shared_ptr<std::vector<uint8_t>>` と、対象範囲の開始位置と長さを保持する。空配列でも有効なストレージを持つ。 |
+| `ByteRef` | ストレージを共有する `ByteArray` と範囲内の `size_t` のオフセットを持つ。要素の生ポインタは保持しない。 |
 | `LValue` | `std::variant<std::shared_ptr<Variable>, ByteRef>` で解決済みの代入先を保持し、`read()` と `write()` を提供する。 |
 
 `src/theelang.cpp` で型名、予約語、型推論、型変換を拡張する。`bytes` を型名と生成関数名の両方に使えるよう、宣言と呼び出しを区別する。`src/theefunc.cpp` の組み込み関数と引数検査も更新する。

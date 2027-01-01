@@ -3,6 +3,31 @@
 
 namespace theelang {
 
+Variant lib_std_exit(Context *cx, const std::vector<Statement> &args)
+{
+	if (args.size() != 1) {
+		cx->push_error("exit() takes exactly one argument");
+		return {};
+	}
+	auto code = eval_argument(cx, args.front());
+	if (cx->has_error()) return {};
+	if (code.is_monostate()) {
+		cx->push_error("Expected an exit code");
+		return {};
+	}
+	auto status = code.to_i64(cx);
+	if (cx->has_error()) return {};
+	if (code.is_f64() && std::get<double>(code.value) != static_cast<double>(status)) {
+		cx->push_error("Exit code must be an integer");
+		return {};
+	}
+	if (status < 0 || status > 255) {
+		cx->push_error("Exit code out of range (0 to 255): " + std::to_string(status));
+		return {};
+	}
+	throw ExitRequest{status};
+}
+
 Variant lib_math_sqrt(Context *cx, const std::vector<Statement> &args)
 {
 	if (args.size() != 1) {

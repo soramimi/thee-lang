@@ -13,6 +13,78 @@
 
 using namespace theelang;
 
+TEST(Calc, Exit)
+{
+	EXPECT_EQ(calc_i64("exit(0); 1 / 0;"), 0);
+	EXPECT_EQ(calc_i64("exit(255); 99;"), 255);
+	EXPECT_EQ(calc_i64("if (false) { exit(2); } 9;"), 9);
+	for (auto code : {"exit();", "exit(1, 2);", "exit(1 / 0);"}) {
+		EXPECT_EQ(calc_i64(code), std::nullopt) << code;
+	}
+}
+
+TEST(Calc, ExitCodeConversion)
+{
+	for (auto form : {"exit(", "return ("}) {
+		auto script = [&](std::string value) { return form + value + ");"; };
+		for (auto value : {"-1", "256", "-0.5", "1.5", "bytes(4)", "\"abc\"", "\"256\"", "\"\""}) {
+			Context cx;
+			calc(&cx, script(value));
+			EXPECT_TRUE(cx.has_error()) << script(value);
+		}
+		for (auto value : {"42", "42.0", "\"42\"", "slice(\"142\", 1, 3)"}) {
+			Context cx;
+			calc(&cx, script(value));
+			ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+			EXPECT_EQ(cx.exit_code, 42);
+		}
+		EXPECT_EQ(calc_i64(script("true")), 1);
+		EXPECT_EQ(calc_i64(script("false")), 0);
+	}
+}
+
+TEST(Calc, ScriptExitStatus)
+{
+	Context cx;
+	calc(&cx, "exit(42);");
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	EXPECT_EQ(cx.exit_code, 42);
+	auto value = calc(&cx, "300;");
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	EXPECT_EQ(value.to_i64(&cx), 300);
+	EXPECT_EQ(cx.exit_code, 0);
+	calc(&cx, "bytes(2);");
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	EXPECT_EQ(cx.exit_code, 0);
+}
+
+TEST(Calc, ExitFromNestedFunction)
+{
+	Context cx;
+	auto result = calc(&cx, R"(
+		i64 n = 41;
+		func i64 stop() {
+			exit(++n);
+			return 0;
+		}
+		while (true) {
+			i64 local = 1;
+			n = stop() + 100;
+			break;
+		}
+		n = -1;
+	)");
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	EXPECT_EQ(result.to_i64(&cx), 42);
+	EXPECT_TRUE(cx.local_scopes.empty());
+	EXPECT_TRUE(cx.calls.empty());
+	EXPECT_EQ(cx.call_depth, 0u);
+	EXPECT_EQ(cx.breakable, 0);
+	auto next = calc(&cx, "n;");
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	EXPECT_EQ(next.to_i64(&cx), 42);
+}
+
 TEST(Calc, BoolValues)
 {
 	Context cx;
@@ -2673,9 +2745,20 @@ TEST(Calc, ReturnFromNestedLoop)
 	EXPECT_TRUE(cx.local_scopes.empty());
 }
 
+TEST(Calc, ScriptReturn)
+{
+	EXPECT_EQ(calc_i64("return; 1 / 0;"), 0);
+	EXPECT_EQ(calc_i64("return 6 * 7; 99;"), 42);
+	EXPECT_EQ(calc_i64("if (0) return; 9;"), 9);
+	EXPECT_EQ(calc_i64("while (true) { if (true) return; break; } 8;"), 0);
+	EXPECT_EQ(calc_i64("func i64 f() { return 5; } i64 i; for (i = 0; i < 2; i++) { return f() + 2; }"), 7);
+	EXPECT_EQ(calc_i64("return 1.5;"), std::nullopt);
+	EXPECT_EQ(calc_i64("return 1 / 0;"), std::nullopt);
+}
+
 TEST(Calc, InvalidReturn)
 {
-	for (auto source : {"return;", "if (0) return;", "func void f() { return 1; }",
+	for (auto source : {"return", "return 1", "func void f() { return 1; }",
 						"func void f() { return }"}) {
 		Context cx;
 		calc(&cx, source);
