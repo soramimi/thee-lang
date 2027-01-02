@@ -1,5 +1,6 @@
-#include "theefunc.h"
 #include <cmath>
+#include "theefunc.h"
+#include "theecalc.h"
 
 namespace theelang {
 
@@ -295,7 +296,7 @@ Variant lib_std_hex(Context *cx, const std::vector<Statement> &args)
 			text[2*i] = digits[byte >> 4];
 			text[2*i+1] = digits[byte & 15];
 		}
-		return std::move(text);
+		return text;
 	} catch (const std::bad_alloc &) {
 		cx->push_error("Cannot allocate hex string");
 		return {};

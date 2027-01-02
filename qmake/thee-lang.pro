@@ -19,6 +19,7 @@ SOURCES += \
         ../src/checked_operator.cpp \
         ../src/main.cpp \
         ../src/tests.cpp \
+        ../src/theecalc.cpp \
         ../src/theefunc.cpp \
         ../src/theelang.cpp
 
@@ -29,6 +30,7 @@ HEADERS += \
     ../src/joinpath.h \
     ../src/strformat.h \
     ../src/tests.h \
+    ../src/theecalc.h \
     ../src/theefunc.h \
     ../src/theelang.h \
     ../src/toi.h

@@ -359,7 +359,7 @@ int parse_number(Context *cx, char const *begin, char const *end, double *out);
 int parse_symbol(Context *cx, char const *begin, char const *end, std::string_view *out);
 
 // Parser views are suffixes of the current input. Keep only numeric positions in the AST.
-// static int parse_space(Context *cx, std::string_view s);
+int parse_space(Context *cx, std::string_view s);
 
 int parse_symbol(Context *cx, std::string_view s, std::string_view *out);
 
@@ -559,15 +559,6 @@ public:
 	}
 };
 
-enum EvalStatus {
-	Normal,
-	Return,
-	Break,
-	Continue,
-	Error,
-};
-std::tuple<EvalStatus, Variant> eval_block(Context *cx, Block const &block);
-
 Variant rvalue(Context *cx, Variant const &v);
 
 Variant eval_argument(Context *cx, Statement const &arg);
@@ -606,74 +597,6 @@ int parse_block(Context *cx, std::string_view s, Block *block);
 
 std::shared_ptr<Block> require_block(Context *cx, std::string_view *s);
 
-EvalStatus eval_statement(Context *cx, Statement const &st, Variant *left);
-
-Variant rvalue(Context *cx, Variant const &v);
-
-bool boolean_cast(Context *cx, Variant const &v);
-
-std::optional<uint8_t> convert_byte(Context *cx, Variant const &value);
-Variant make_bytes(Context *cx, int64_t length, uint8_t initial,
-                   ByteArray (*allocate)(size_t, uint8_t) = nullptr);
-std::optional<Variant> convert_value(Context *cx, VariableType type, Variant const &value);
-
-// static EvalStatus eval_body(Context *cx, Block const &body, Variant *result);
-
-class FunctionFrame {
-	Context &cx;
-	std::vector<Context::Scope> caller_scopes;
-	int caller_breakable;
-public:
-	FunctionFrame(Context &context, CallFunction const &call)
-		: cx(context), caller_breakable(cx.breakable)
-	{
-		cx.calls.push_back({call.symbol, call.location});
-		caller_scopes.swap(cx.local_scopes);
-		cx.breakable = 0;
-		++cx.call_depth;
-	}
-	~FunctionFrame()
-	{
-		--cx.call_depth;
-		cx.calls.pop_back();
-		cx.breakable = caller_breakable;
-		caller_scopes.swap(cx.local_scopes);
-	}
-	FunctionFrame(FunctionFrame const &) = delete;
-	FunctionFrame &operator=(FunctionFrame const &) = delete;
-};
-
-// static EvalStatus call_user_function(Context *cx, Function const &function, CallFunction const &call, Variant *result);
-
-EvalStatus eval_loop(Context *cx, Block const &condition, Block const &body, bool run_first, Variant *result, Block const *update = nullptr);
-
-// EvalStatus eval_statement(Context *cx, Statement const &st, Variant *left);
-
-// std::tuple<EvalStatus, Variant> eval_block(Context *cx, Block const &block);
-
-static inline std::optional<VariableType> function_value_type(std::string_view type)
-{
-	if (type == kw_bool) return VariableType::Bool;
-	if (type == kw_i64) return VariableType::I64;
-	if (type == kw_f64) return VariableType::F64;
-	if (type == kw_string) return VariableType::String;
-	if (type == kw_strview) return VariableType::StringView;
-	if (type == kw_bytes) return VariableType::Bytes;
-	return std::nullopt;
-}
-
-// static bool parse_parameters(Context *cx, std::string_view &s, std::vector<Parameter> &parameters);
-
-// static std::optional<Function> parse_function_definition(Context *cx, std::string_view &s);
-
-Variant calc(Context *cx, std::string_view s);
-
-double calc_f64(std::string_view s);
-
-std::optional<int64_t> calc_i64(std::string_view s);
-
-std::string calc_string(std::string_view s);
-
 } // namespace theelang
 
 namespace std {
@@ -684,6 +607,5 @@ template<> struct hash<theelang::Operator> {
 	}
 };
 }
-
 
 #endif // THEELANG_H

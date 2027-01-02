@@ -13,5 +13,8 @@ thee:
 clean:
 	rm -rf _out
 
+install:
+	install -m 755 $(THEE) ~/.local/bin/
+
 sum100:
 	$(THEE) theesamples/sum100.thee
