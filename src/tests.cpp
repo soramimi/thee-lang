@@ -1792,18 +1792,20 @@ TEST(Calc, ForWithDeclaration)
 	{
 		Context cx;
 		cx.set_variable("z", (double)0);
-		Variant v = calc(&cx, R"--(
+		calc(&cx, R"--(
 for (i64 i = 0; i < 100; i++) {
 	z = z + i + 1;
 }
 )--");
+		ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+		EXPECT_FALSE(cx.find_variable("i"));
 		double z = cx.get_variable("z").to_f64(&cx);
 		EXPECT_EQ(z, 5050);
 	}
 	{
 		Context cx;
 		cx.set_variable("z", (double)0);
-		Variant v = calc(&cx, R"--(
+		calc(&cx, R"--(
 for (i64 i = 0; i < 200; ++i) {
 	if (i == 100) {
 		break;
@@ -1811,9 +1813,69 @@ for (i64 i = 0; i < 200; ++i) {
 	z = z + i + 1;
 }
 )--");
+		ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+		EXPECT_FALSE(cx.find_variable("i"));
 		double z = cx.get_variable("z").to_f64(&cx);
 		EXPECT_EQ(z, 5050);
 	}
+}
+
+TEST(Calc, ForDeclarationScope)
+{
+	Context cx;
+	calc(&cx, R"(
+		i64 i = 99, sum = 0;
+		for (i64 i = 0, end = i + 4; i < end; ++i) {
+			if (i == 2) continue;
+			sum += i;
+		}
+		for (auto i = 5; i < 6; ++i) sum += i;
+		for (i64 i = 1; false; ++i) sum = -1;
+	)");
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	EXPECT_EQ(cx.get_variable("sum").to_i64(&cx), 9);
+	EXPECT_EQ(cx.get_variable("i").to_i64(&cx), 99);
+	EXPECT_FALSE(cx.find_variable("end"));
+	EXPECT_TRUE(cx.local_scopes.empty());
+}
+
+TEST(Calc, ForDeclarationCleanup)
+{
+	for (auto source : {
+		"for (i64 i = 0, j = 1/0; false; ++i) {}",
+		"for (i64 i = 0; 1/0; ++i) {}",
+		"for (i64 i = 0; true; i = 1/0) continue;",
+		"for (i64 i = 0; true; ++i) { 1/0; }",
+		"for (auto i; false; ++i) {}",
+		"for (i64 i = 0; false; ++i) {} break;"
+	}) {
+		Context cx;
+		calc(&cx, source);
+		EXPECT_TRUE(cx.has_error()) << source;
+		EXPECT_FALSE(cx.find_variable("i")) << source;
+		EXPECT_TRUE(cx.local_scopes.empty()) << source;
+		EXPECT_EQ(cx.breakable, 0);
+	}
+	Context cx;
+	calc(&cx, "for (i64 i = 7; true; ++i) { return i; }");
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	EXPECT_EQ(cx.exit_code, 7);
+	EXPECT_FALSE(cx.find_variable("i"));
+	EXPECT_TRUE(cx.local_scopes.empty());
+	EXPECT_EQ(cx.breakable, 0);
+	EXPECT_EQ(calc_i64("func i64 f() { for (i64 i = 3; true; ++i) return i; } f() + 1;"), 4);
+}
+
+TEST(Calc, ForConstructorInitializer)
+{
+	Context cx;
+	calc(&cx, R"(
+		i64 n = 0;
+		for (bytes(++n); false; ++n) {}
+		for (string /* constructor */ (bytes("x")); false; ++n) {}
+	)");
+	ASSERT_FALSE(cx.has_error()) << cx.diagnostic();
+	EXPECT_EQ(cx.get_variable("n").to_i64(&cx), 1);
 }
 
 TEST(Calc, While)

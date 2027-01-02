@@ -1038,7 +1038,7 @@ int parse_formula(Context *cx, std::string_view s, int current_priority, Stateme
 	return s.data() - head;
 }
 
-int parse_declaration(Context *cx, std::string_view s, Statement *st, std::string_view sym)
+static int parse_declaration(Context *cx, std::string_view s, Statement *st, std::string_view sym)
 {
 	char const *head = s.data();
 	int n;
@@ -1101,13 +1101,20 @@ int parse_declaration(Context *cx, std::string_view s, Statement *st, std::strin
 	return s.data() - head;
 }
 
-int parse_expression(Context *cx, std::string_view s, Statement *st)
+static int parse_declaration_or_expression(Context *cx, std::string_view s, Statement *st)
 {
 	char const *head = s.data();
 	int n;
 
 	std::string_view sym;
 	n = parse_symbol(cx, s, &sym);
+	if (sym == kw_bytes || sym == kw_string) {
+		// 先読みして、コンストラクタ式の可能性がある場合は変数宣言として扱わない
+		auto rest = s.substr(n);
+		rest.remove_prefix(parse_space(cx, rest));
+		if (cx->has_error()) return 0;
+		if (!rest.empty() && rest.front() == '(') n = 0; // Constructor expression
+	}
 	if (n > 0 && is_type_name(sym)) {
 		s.remove_prefix(n);
 		do {
@@ -1146,13 +1153,6 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 	auto location = cx->location;
 	std::string_view sym;
 	n = parse_symbol(cx, s, &sym);
-	if (sym == kw_bytes || sym == kw_string) {
-		// 先読みして、コンストラクタ式の可能性がある場合は変数宣言として扱わない
-		auto rest = s.substr(n);
-		rest.remove_prefix(parse_space(cx, rest));
-		if (cx->has_error()) return 0;
-		if (!rest.empty() && rest.front() == '(') n = 0; // Constructor expression
-	}
 	if (n > 0 && sym == kw_return) {
 		s.remove_prefix(n);
 		auto function = cx->parsing_function;
@@ -1322,7 +1322,7 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 		}
 
 		Statement st_init;
-		n = parse_expression(cx, s, &st_init);
+		n = parse_declaration_or_expression(cx, s, &st_init);
 		if (cx->has_error()) return 0;
 		s.remove_prefix(n);
 
@@ -1375,36 +1375,13 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 		return s.data() - head;
 	}
 
-	if (n > 0 && is_type_name(sym)) {
-		s.remove_prefix(n);
-		do {
-			n = parse_declaration(cx, s, st, sym);
-			if (cx->has_error()) return 0;
-			if (n == 0) {
-				cx->push_error("Expected variable declaration");
-				return 0;
-			}
-			s.remove_prefix(n);
-		} while (accept_next_char(cx, &s, ','));
-		if (!accept_next_char(cx, &s, ';')) {
-			cx->push_error("Expected ';' after variable declaration");
-			return 0;
-		}
-		return s.data() - head;
-	}
-
-	n = parse_formula(cx, s, 0, st);
+	n = parse_declaration_or_expression(cx, s, st);
 	if (cx->has_error()) return 0;
-	if (st->instructions.size() == 1 && st->instructions.front().op == op_add) {
-		auto &operand = st->instructions.front().operand;
-		if (auto call = std::get_if<std::shared_ptr<CallFunction>>(&operand.value)) {
-			(*call)->standalone = true;
-		}
-	}
 	s.remove_prefix(n);
-
-	(void)accept_next_char(cx, &s, ';');
-
+	if (!accept_next_char(cx, &s, ';') && !st->instructions.empty() && st->instructions.front().op == op_define) {
+		cx->push_error("Expected ';' after variable declaration");
+		return 0;
+	}
 	return s.data() - head;
 }
 
@@ -1619,11 +1596,19 @@ std::optional<Variant> convert_value(Context *cx, VariableType type, const Varia
 	return result;
 }
 
+class LocalScope {
+	Context &cx;
+public:
+	explicit LocalScope(Context &context) : cx(context) { cx.local_scopes.emplace_back(); }
+	~LocalScope() { cx.local_scopes.pop_back(); }
+	LocalScope(LocalScope const &) = delete;
+	LocalScope &operator=(LocalScope const &) = delete;
+};
+
 EvalStatus eval_body(Context *cx, const Block &body, Variant *result)
 {
-	cx->local_scopes.emplace_back();
+	LocalScope scope(*cx);
 	auto [status, value] = eval_block(cx, body);
-	cx->local_scopes.pop_back();
 	if (status == Return) *result = std::move(value);
 	return status;
 }
@@ -1841,6 +1826,7 @@ EvalStatus eval_statement(Context *cx, const Statement &st, Variant *left)
 			continue;
 		}
 		if (f.op == kw_for) {
+			LocalScope loop_scope(*cx);
 			auto const &loop = std::get<std::shared_ptr<ControlFlowFor>>(f.control_flow);
 			if (loop->init_expr && std::get<0>(eval_block(cx, *loop->init_expr)) == Error) return Error;
 			return eval_loop(cx, *loop->cond_expr, *loop->body_block, false, left, loop->update_expr.get());
@@ -2260,14 +2246,11 @@ Variant calc(Context *cx, std::string_view s)
 	}
 	// Publish definitions only after the whole input parses, before any forward call.
 	cx->functions.merge(definitions);
-	const auto scope_depth = cx->local_scopes.size();
 	const int breakable = cx->breakable;
 	try {
 		auto [stat, val] = eval_block(cx, block);
 		return stat == Error ? Variant{} : rvalue(cx, val);
 	} catch (const ExitRequest &request) {
-		// FunctionFrame restores callers, but exit bypasses block and loop cleanup.
-		cx->local_scopes.resize(scope_depth);
 		cx->breakable = breakable;
 		cx->exit_code = static_cast<int>(request.code);
 		return request.code;
