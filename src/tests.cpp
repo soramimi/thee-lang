@@ -1787,6 +1787,35 @@ for (i = 0; i < 200; i = i + 1) {
 	}
 }
 
+TEST(Calc, ForWithDeclaration)
+{
+	{
+		Context cx;
+		cx.set_variable("z", (double)0);
+		Variant v = calc(&cx, R"--(
+for (i64 i = 0; i < 100; i++) {
+	z = z + i + 1;
+}
+)--");
+		double z = cx.get_variable("z").to_f64(&cx);
+		EXPECT_EQ(z, 5050);
+	}
+	{
+		Context cx;
+		cx.set_variable("z", (double)0);
+		Variant v = calc(&cx, R"--(
+for (i64 i = 0; i < 200; ++i) {
+	if (i == 100) {
+		break;
+	}
+	z = z + i + 1;
+}
+)--");
+		double z = cx.get_variable("z").to_f64(&cx);
+		EXPECT_EQ(z, 5050);
+	}
+}
+
 TEST(Calc, While)
 {
 	{

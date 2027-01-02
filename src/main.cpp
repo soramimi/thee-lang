@@ -41,8 +41,22 @@ int execmain()
 	return cx.exit_code;
 }
 
+void debug1()
+{
+	theelang::Context cx;
+	theelang::Variant v = calc(&cx, R"--(
+string s = string(bytes("Hello, world"));
+)--");
+	std::string s = cx.get_variable("s").to_stdstring();
+}
+
 int main(int argc, char **argv)
 {
+	if (1) {
+		debug1();
+		// return 0;
+	}
+	
 	std::unique_ptr<Global> g = std::make_unique<Global>();
 	global = g.get();
 	

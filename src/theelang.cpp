@@ -393,11 +393,11 @@ int parse_symbol(Context *cx, const char *begin, const char *end, std::string_vi
 	char const *ptr = begin;
 	if (ptr < end) {
 		int c = (unsigned char)*ptr;
-		if (c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_') {
+		if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {
 			ptr++;
 			while (ptr < end) {
 				c = (unsigned char)*ptr;
-				if (c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_') {
+				if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
 					ptr++;
 				} else {
 					break;
@@ -1038,6 +1038,102 @@ int parse_formula(Context *cx, std::string_view s, int current_priority, Stateme
 	return s.data() - head;
 }
 
+int parse_declaration(Context *cx, std::string_view s, Statement *st, std::string_view sym)
+{
+	char const *head = s.data();
+	int n;
+	
+	auto location = cx->location;
+
+	std::string_view name;
+	n = parse_symbol(cx, s, &name);
+	if (cx->has_error()) return 0;
+	if (n == 0) {
+		cx->push_error("Expected symbol after type declaration");
+		return 0;
+	}
+	if (is_reserved_name(name)) {
+		cx->push_error("Reserved variable name: " + std::string(name));
+		return 0;
+	}
+	s.remove_prefix(n);
+	
+	auto def = std::make_shared<Define>(name);
+	Variant initial;
+	if (sym == kw_bool) {
+		def->type = VariableType::Bool;
+		initial = false;
+	} else if (sym == kw_f64) {
+		def->type = VariableType::F64;
+		initial = 0.0;
+	} else if (sym == kw_i64) {
+		def->type = VariableType::I64;
+		initial = int64_t{0};
+	} else if (sym == kw_string) {
+		def->type = VariableType::String;
+		initial = std::string();
+	} else if (sym == kw_bytes) {
+		def->type = VariableType::Bytes;
+	} else if (sym == kw_strview) {
+		def->type = VariableType::StringView;
+		initial = std::string();
+	}
+	
+	if (accept_next_char(cx, &s, '=')) {
+		auto expr = std::make_shared<Statement>();
+		n = parse_formula(cx, s, 1, expr.get());
+		if (cx->has_error()) return 0;
+		if (n == 0) {
+			cx->push_error("Expected expression after '='");
+			return 0;
+		}
+		s.remove_prefix(n);
+		
+		initial = expr;
+	} else if (def->type == VariableType::Auto) {
+		cx->push_error("Expected initializer for auto variable: " + std::string(name));
+		return 0;
+	}
+	
+	def->value = std::make_shared<Variant>(std::move(initial));
+	st->instructions.emplace_back(Operator(op_define, 0), def, location);
+	
+	return s.data() - head;
+}
+
+int parse_expression(Context *cx, std::string_view s, Statement *st)
+{
+	char const *head = s.data();
+	int n;
+
+	std::string_view sym;
+	n = parse_symbol(cx, s, &sym);
+	if (n > 0 && is_type_name(sym)) {
+		s.remove_prefix(n);
+		do {
+			n = parse_declaration(cx, s, st, sym);
+			if (cx->has_error()) return 0;
+			if (n == 0) {
+				cx->push_error("Expected variable declaration");
+				return 0;
+			}
+			s.remove_prefix(n);
+		} while (accept_next_char(cx, &s, ','));
+		return s.data() - head;
+	}
+
+	n = parse_formula(cx, s, 0, st);
+	if (cx->has_error()) return 0;
+	if (st->instructions.size() == 1 && st->instructions.front().op == op_add) {
+		auto &operand = st->instructions.front().operand;
+		if (auto call = std::get_if<std::shared_ptr<CallFunction>>(&operand.value)) {
+			(*call)->standalone = true;
+		}
+	}
+	s.remove_prefix(n);
+	return s.data() - head;
+}
+
 int parse_statement(Context *cx, std::string_view s, Statement *st)
 {
 	char const *head = s.data();
@@ -1051,6 +1147,7 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 	std::string_view sym;
 	n = parse_symbol(cx, s, &sym);
 	if (sym == kw_bytes || sym == kw_string) {
+		// 先読みして、コンストラクタ式の可能性がある場合は変数宣言として扱わない
 		auto rest = s.substr(n);
 		rest.remove_prefix(parse_space(cx, rest));
 		if (cx->has_error()) return 0;
@@ -1117,19 +1214,19 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 			cx->push_error("Expected ')' after condition");
 			return 0;
 		}
-
+		
 		std::shared_ptr<Block> bl_then = require_block(cx, &s);
 		if (cx->has_error()) return 0;
 		assert(bl_then);
-
+		
 		n = parse_symbol(cx, s, &sym);
 		if (n > 0 && sym == kw_else) {
 			s.remove_prefix(n);
-
+			
 			std::shared_ptr<Block> bl_else = require_block(cx, &s);
 			if (cx->has_error()) return 0;
 			assert(bl_else);
-
+			
 			std::shared_ptr<ControlFlowIf> cf_if = std::make_shared<ControlFlowIf>();
 			cf_if->then_block = bl_then;
 			cf_if->else_block = bl_else;
@@ -1137,15 +1234,16 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 			st->instructions.emplace_back(Operator(kw_if, 0), cond_var, location);
 			st->instructions.back().control_flow = cf_if;
 			return s.data() - head;
-		} else { // Only 'if' without 'else'
-			std::shared_ptr<ControlFlowIf> cf_if = std::make_shared<ControlFlowIf>();
-			cf_if->then_block = bl_then;
-			Variant cond_var = st_cond;
-			st->instructions.emplace_back(Operator(kw_if, 0), cond_var, location);
-			st->instructions.back().control_flow = cf_if;
-			return s.data() - head;
 		}
-	} else if (n > 0 && sym == kw_while) {
+		// Only 'if' without 'else'
+		std::shared_ptr<ControlFlowIf> cf_if = std::make_shared<ControlFlowIf>();
+		cf_if->then_block = bl_then;
+		Variant cond_var = st_cond;
+		st->instructions.emplace_back(Operator(kw_if, 0), cond_var, location);
+		st->instructions.back().control_flow = cf_if;
+		return s.data() - head;
+	}
+	if (n > 0 && sym == kw_while) {
 		s.remove_prefix(n);
 
 		if (!accept_next_char(cx, &s, '(')) {
@@ -1173,7 +1271,8 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 		st->instructions.emplace_back(Operator(kw_while, 0), Variant{}, location);
 		st->instructions.back().control_flow = cf_while;
 		return s.data() - head;
-	} else if (n > 0 && sym == kw_do) {
+	}
+	if (n > 0 && sym == kw_do) {
 		s.remove_prefix(n);
 
 		std::shared_ptr<Block> block = require_block(cx, &s);
@@ -1213,7 +1312,8 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 			cx->push_error("Expected 'while' after 'do' block");
 			return 0;
 		}
-	} else if (n > 0 && sym == kw_for) {
+	}
+	if (n > 0 && sym == kw_for) {
 		s.remove_prefix(n);
 
 		if (!accept_next_char(cx, &s, '(')) {
@@ -1222,7 +1322,7 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 		}
 
 		Statement st_init;
-		n = parse_formula(cx, s, 0, &st_init);
+		n = parse_expression(cx, s, &st_init);
 		if (cx->has_error()) return 0;
 		s.remove_prefix(n);
 
@@ -1263,7 +1363,8 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 		st->instructions.emplace_back(Operator(kw_for, 0), Variant{}, location);
 		st->instructions.back().control_flow = cf_for;
 		return s.data() - head;
-	} else if (n > 0 && (sym == kw_break || sym == kw_continue)) {
+	}
+	if (n > 0 && (sym == kw_break || sym == kw_continue)) {
 		s.remove_prefix(n);
 		auto keyword = sym == kw_break ? kw_break : kw_continue;
 		st->instructions.emplace_back(Operator(keyword, 0), Variant{}, location);
@@ -1272,61 +1373,18 @@ int parse_statement(Context *cx, std::string_view s, Statement *st)
 			return 0;
 		}
 		return s.data() - head;
-	} else if (n > 0 && is_type_name(sym)) {
+	}
+
+	if (n > 0 && is_type_name(sym)) {
 		s.remove_prefix(n);
 		do {
-			std::string_view name;
-			n = parse_symbol(cx, s, &name);
+			n = parse_declaration(cx, s, st, sym);
 			if (cx->has_error()) return 0;
 			if (n == 0) {
-				cx->push_error("Expected symbol after type declaration");
-				return 0;
-			}
-			if (is_reserved_name(name)) {
-				cx->push_error("Reserved variable name: " + std::string(name));
+				cx->push_error("Expected variable declaration");
 				return 0;
 			}
 			s.remove_prefix(n);
-
-			auto def = std::make_shared<Define>(name);
-			Variant initial;
-			if (sym == kw_bool) {
-				def->type = VariableType::Bool;
-				initial = false;
-			} else if (sym == kw_f64) {
-				def->type = VariableType::F64;
-				initial = 0.0;
-			} else if (sym == kw_i64) {
-				def->type = VariableType::I64;
-				initial = int64_t{0};
-			} else if (sym == kw_string) {
-				def->type = VariableType::String;
-				initial = std::string();
-			} else if (sym == kw_bytes) {
-				def->type = VariableType::Bytes;
-			} else if (sym == kw_strview) {
-				def->type = VariableType::StringView;
-				initial = std::string();
-			}
-
-			if (accept_next_char(cx, &s, '=')) {
-				auto expr = std::make_shared<Statement>();
-				n = parse_formula(cx, s, 1, expr.get());
-				if (cx->has_error()) return 0;
-				if (n == 0) {
-					cx->push_error("Expected expression after '='");
-					return 0;
-				}
-				s.remove_prefix(n);
-
-				initial = expr;
-			} else if (def->type == VariableType::Auto) {
-				cx->push_error("Expected initializer for auto variable: " + std::string(name));
-				return 0;
-			}
-
-			def->value = std::make_shared<Variant>(std::move(initial));
-			st->instructions.emplace_back(Operator(op_define, 0), def, location);
 		} while (accept_next_char(cx, &s, ','));
 		if (!accept_next_char(cx, &s, ';')) {
 			cx->push_error("Expected ';' after variable declaration");

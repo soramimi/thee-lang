@@ -1,6 +1,5 @@
 i64 sum;
-i64 i;
-for (i = 0; i < 100; i++) {
+for (i64 i = 0; i < 100; i++) {
 	sum = sum + i + 1;
 }
 printf("%d\n", sum);
