@@ -1,0 +1,30 @@
+
+f64 cx = -0.75;
+f64 cy = 0;
+f64 zoom = 1.5;
+
+f64 scale = 2.0 / zoom;
+for (i64 i = 0; i < 40; i++) {
+	string line;
+	for (i64 j = 0; j < 70; j++) {
+		f64 x = (j - 35) / 35.0 * scale + cx;
+		f64 y = (i - 20) / 20.0 * scale + cy;
+		f64 u = x;
+		f64 v = y;
+		i64 k = 100;
+		while (k > 0) {
+			f64 uu = u * u;
+			f64 vv = v * v;
+			if (uu + vv >= 4) break;
+			v = 2 * u * v + y;
+			u = uu - vv + x;
+			k--;
+		}
+		if (k == 0) {
+			line += " ";
+		} else {
+			line += "*";
+		}
+	}
+	println(line);
+}

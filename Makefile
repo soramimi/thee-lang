@@ -17,4 +17,4 @@ install:
 	install -m 755 $(THEE) ~/.local/bin/
 
 sum100:
-	$(THEE) theesamples/sum100.thee
+	$(THEE) theesamples/mandelbrot.thee
